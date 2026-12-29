@@ -504,11 +504,165 @@ window.api.onBarcode((record) => {
 
 window.api.onRecordVideoUpdated?.(() => {
   scheduleReload();
+  scheduleFailuresRefresh();
+});
+
+// ============ 录像下载异常提示（红色徽章 + 原因面板） ============
+const videoFailuresBarEl = document.getElementById('videoFailuresBar');
+const videoFailuresCountEl = document.getElementById('videoFailuresCount');
+const failuresModalEl = document.getElementById('failuresModal');
+const failuresBodyEl = document.getElementById('failuresBody');
+const retryFailuresBtnEl = document.getElementById('retryFailuresBtn');
+const closeFailuresBtnEl = document.getElementById('closeFailuresBtn');
+let failureGroups = [];
+let failuresRefreshTimer = null;
+
+// 合并刷新请求：录像状态高频变化时避免查询风暴
+function scheduleFailuresRefresh() {
+  if (failuresRefreshTimer) return;
+  failuresRefreshTimer = setTimeout(() => {
+    failuresRefreshTimer = null;
+    refreshFailuresSummary();
+  }, 1000);
+}
+
+async function refreshFailuresSummary() {
+  if (!videoFailuresBarEl || !videoFailuresCountEl) return;
+  try {
+    const res = await window.api.videoFailuresSummary?.();
+    if (!res?.ok) return;
+    failureGroups = res.groups || [];
+    const total = Number(res.total || 0);
+    videoFailuresCountEl.textContent = String(total);
+    videoFailuresBarEl.classList.toggle('hidden', total <= 0);
+  } catch (e) { }
+}
+
+function renderFailuresPanel() {
+  if (!failuresBodyEl) return;
+  if (!failureGroups.length) {
+    failuresBodyEl.textContent = '当前没有异常记录';
+    return;
+  }
+  failuresBodyEl.innerHTML = '';
+  for (const g of failureGroups) {
+    const sec = document.createElement('div');
+    sec.className = 'failures-group';
+    const head = document.createElement('div');
+    head.className = `failures-group-head${g.canRetry ? '' : ' failures-group-fixed'}`;
+    head.textContent = `${g.label}：${g.count} 条${g.canRetry ? '' : '（遗留数据，重试无效，不参与处理）'}`;
+    sec.appendChild(head);
+    const ul = document.createElement('ul');
+    ul.className = 'failures-list';
+    for (const it of g.items) {
+      const li = document.createElement('li');
+      li.textContent = `${String(it.scanned_at || '').slice(5, 16)}  ${it.barcode}  ${it.message || ''}`;
+      ul.appendChild(li);
+    }
+    sec.appendChild(ul);
+    if (g.count > g.items.length) {
+      const more = document.createElement('div');
+      more.className = 'failures-more';
+      more.textContent = `…等共 ${g.count} 条`;
+      sec.appendChild(more);
+    }
+    failuresBodyEl.appendChild(sec);
+  }
+}
+
+videoFailuresBarEl?.addEventListener('click', async () => {
+  failuresModalEl?.classList.remove('hidden');
+  failuresBodyEl.textContent = '加载中...';
+  await refreshFailuresSummary();
+  renderFailuresPanel();
+});
+
+closeFailuresBtnEl?.addEventListener('click', () => {
+  failuresModalEl?.classList.add('hidden');
+});
+
+retryFailuresBtnEl?.addEventListener('click', async () => {
+  const ids = [];
+  for (const g of failureGroups) {
+    if (g.canRetry) for (const id of (g.allIds || [])) ids.push(Number(id));
+  }
+  if (!ids.length) {
+    showToast('没有可自动重试的异常（"无工作台/未配置录像"属于遗留数据或配置问题，需先到工作台管理处理）');
+    return;
+  }
+  const capped = ids.slice(0, 200);
+  const skipped = ids.length - capped.length;
+  if (!confirm(`对 ${capped.length} 条异常记录重新提交录像下载？${skipped > 0 ? `（超出 200 条上限，本次先处理 ${capped.length} 条）` : ''}每条间隔 8 秒。`)) return;
+  const result = await window.api.retryVideoIds?.(capped);
+  if (result?.ok) {
+    showToast(`已提交 ${result.submitted} 条补下载，结果稍后刷新可见`);
+    failuresModalEl?.classList.add('hidden');
+    scheduleReload();
+    scheduleFailuresRefresh();
+  } else {
+    showToast('批量补下载失败，请查看日志');
+  }
+});
+
+// ============ 软件运行异常提示（白屏/崩溃等软件自身问题） ============
+// 白屏发生的当下界面无法提示；主进程记录异常，界面自动恢复后在此显示"发生过什么"。
+const systemIssuesBarEl = document.getElementById('systemIssuesBar');
+const systemIssuesCountEl = document.getElementById('systemIssuesCount');
+const systemIssuesModalEl = document.getElementById('systemIssuesModal');
+const systemIssuesBodyEl = document.getElementById('systemIssuesBody');
+const ackSystemIssuesBtnEl = document.getElementById('ackSystemIssuesBtn');
+const closeSystemIssuesBtnEl = document.getElementById('closeSystemIssuesBtn');
+
+async function refreshSystemIssues() {
+  if (!systemIssuesBarEl || !systemIssuesCountEl) return;
+  try {
+    const res = await window.api.getSystemIssues?.();
+    if (!res?.ok) return;
+    const unread = Number(res.unread || 0);
+    systemIssuesCountEl.textContent = String(unread);
+    systemIssuesBarEl.classList.toggle('hidden', unread <= 0);
+  } catch (e) { }
+}
+
+function renderSystemIssuesPanel(issues) {
+  if (!systemIssuesBodyEl) return;
+  if (!issues || !issues.length) {
+    systemIssuesBodyEl.textContent = '本次运行没有记录到软件异常';
+    return;
+  }
+  systemIssuesBodyEl.innerHTML = '';
+  const ul = document.createElement('ul');
+  ul.className = 'failures-list';
+  for (const it of [...issues].reverse()) { // 最新在最上
+    const li = document.createElement('li');
+    li.textContent = `${it.time}  【${it.type}】${it.message}`;
+    ul.appendChild(li);
+  }
+  systemIssuesBodyEl.appendChild(ul);
+}
+
+systemIssuesBarEl?.addEventListener('click', async () => {
+  systemIssuesModalEl?.classList.remove('hidden');
+  systemIssuesBodyEl.textContent = '加载中...';
+  const res = await window.api.getSystemIssues?.();
+  renderSystemIssuesPanel(res?.ok ? res.issues : []);
+});
+
+ackSystemIssuesBtnEl?.addEventListener('click', async () => {
+  await window.api.markSystemIssuesRead?.();
+  systemIssuesBarEl?.classList.add('hidden');
+  systemIssuesModalEl?.classList.add('hidden');
+});
+
+closeSystemIssuesBtnEl?.addEventListener('click', () => {
+  systemIssuesModalEl?.classList.add('hidden');
 });
 
 window.addEventListener('DOMContentLoaded', async () => {
   pageSize = pageSizeSelectEl.value === 'all' ? 'all' : Number(pageSizeSelectEl.value);
   await loadDevicesForFilter();
   await loadRecords();
+  refreshFailuresSummary();
+  refreshSystemIssues();
   if (currentRecords.length) setLatest(currentRecords[0]);
 });

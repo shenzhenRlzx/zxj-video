@@ -104,10 +104,31 @@ function flushLogPush() {
   logPushTimer = null;
   if (!pendingLogPush.length) return;
   const batch = pendingLogPush.splice(0, pendingLogPush.length);
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('log-batch', batch);
-  }
+  safeSend(mainWindow, 'log-batch', batch);
 }
+
+// ============ 软件运行异常采集 ============
+// 渲染进程崩溃/内部错误等"软件自身的问题"记录在此；界面（含白屏自动恢复后）拉取展示，
+// 让用户不用翻日志文件就能知道软件出过什么问题。历史明细仍在日志文件中。
+const systemIssues = [];          // { ts, type, message }
+let systemIssuesReadAt = 0;       // 界面已读时间戳（毫秒）
+
+function recordSystemIssue(type, message) {
+  try {
+    const ts = Date.now();
+    const item = { ts, time: localTimestamp(), type, message: String(message || '').slice(0, 500) };
+    systemIssues.push(item);
+    if (systemIssues.length > 200) systemIssues.splice(0, systemIssues.length - 200);
+    console.error(`[SystemIssue] ${type}: ${item.message}`);
+  } catch (e) { }
+}
+
+process.on('uncaughtException', (e) => {
+  recordSystemIssue('主进程内部错误', e?.stack || e?.message || String(e));
+});
+process.on('unhandledRejection', (e) => {
+  recordSystemIssue('主进程未处理的异步错误', e?.stack || e?.message || String(e));
+});
 
 const originalConsole = {
   log: console.log.bind(console),
@@ -160,7 +181,19 @@ function createWindow() {
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   mainWindow.webContents.on('did-finish-load', () => {
+    mainWindowRendererGone = false; // 界面重载完成，恢复推送
     sendRuntimeInfoToRenderer();
+  });
+  // 渲染进程崩溃（现场白屏/远程会话 GPU 上下文丢失）→ 1 秒后自动重载界面；
+  // 收数/入库在主进程，重载期间扫码不受影响；崩溃事件记入异常列表，界面恢复后可见
+  mainWindow.webContents.on('render-process-gone', (event, details) => {
+    mainWindowRendererGone = true;
+    recordSystemIssue('界面渲染异常（白屏原因）', `渲染进程退出(${details?.reason})，界面已自动重载`);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.reload();
+      }, 1000);
+    }
   });
   mainWindow.on('close', () => {
     if (toastWindow && !toastWindow.isDestroyed()) {
@@ -238,6 +271,23 @@ function positionToastWindow() {
 
 const pendingToasts = []; // app ready 前收到的 toast 暂存，ready 后补显
 
+// 渲染进程可能已崩溃/销毁（现场白屏场景：Render frame was disposed），
+// send 必须防御：抛错会中断主进程业务链（如扫码入库后不再触发录像下载）
+let mainWindowRendererGone = false; // 崩溃→重载完成期间为 true，此窗口内跳过推送
+
+function safeSend(win, channel, payload) {
+  try {
+    if (!win || win.isDestroyed()) return false;
+    // 崩溃→重载完成的窗口期：frame 已失效，send 会触发 Electron 内部报错刷日志，跳过
+    if (win === mainWindow && mainWindowRendererGone) return false;
+    try { if (win.webContents.isCrashed?.()) return false; } catch (e) { }
+    win.webContents.send(channel, payload);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 function showToast(message) {
   // app ready 之前不允许创建 BrowserWindow（扫码枪可能在初始化完成前连入）
   if (!app.isReady()) {
@@ -248,7 +298,7 @@ function showToast(message) {
   ensureToastWindow();
   positionToastWindow();
 
-  toastWindow.webContents.send('toast', { message });
+  safeSend(toastWindow, 'toast', { message });
   toastWindow.showInactive();
 
   if (toastTimer) clearTimeout(toastTimer);
@@ -267,8 +317,8 @@ function notifyRecordVideoUpdated(recordId) {
   if (videoNotifyTimer) return;
   videoNotifyTimer = setTimeout(() => {
     videoNotifyTimer = null;
-    if (!mainWindow || mainWindow.isDestroyed() || !pendingVideoNotify.size) return;
-    mainWindow.webContents.send('record-video-updated', { ids: Array.from(pendingVideoNotify) });
+    if (!pendingVideoNotify.size) return;
+    safeSend(mainWindow, 'record-video-updated', { ids: Array.from(pendingVideoNotify) });
     pendingVideoNotify.clear();
   }, 1000);
 }
@@ -281,8 +331,8 @@ function notifyRecordVideoUpdatedNow(recordId) {
     clearTimeout(videoNotifyTimer);
     videoNotifyTimer = null;
   }
-  if (mainWindow && !mainWindow.isDestroyed() && pendingVideoNotify.size) {
-    mainWindow.webContents.send('record-video-updated', { ids: Array.from(pendingVideoNotify) });
+  if (pendingVideoNotify.size) {
+    safeSend(mainWindow, 'record-video-updated', { ids: Array.from(pendingVideoNotify) });
     pendingVideoNotify.clear();
   }
 }
@@ -349,9 +399,7 @@ function handleScan(barcodeRaw, device) {
     showToast(`扫码入库失败: ${barcode}（详见日志）`);
     return null;
   }
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('barcode', record);
-  }
+  safeSend(mainWindow, 'barcode', record);
   const deviceName = record.device_name || device?.name || null;
   const prefix = deviceName ? `${deviceName} - ` : '';
   showToast(`${prefix}扫码成功: ${record.barcode}`);
@@ -1352,8 +1400,7 @@ class ScannerManager {
   }
 
   broadcast() {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    mainWindow.webContents.send('scanners-status', this.getRuntimeInfo());
+    safeSend(mainWindow, 'scanners-status', this.getRuntimeInfo());
   }
 
   setState(id, next) {
@@ -1563,6 +1610,11 @@ if (gotTheLock) app.whenReady().then(async () => {
   restorePendingVideoTasks();
   resubmitPreviouslySkippedRecords();
   startAutoRestartScheduler();
+  // GPU/工具进程异常也记入软件异常列表（renderer 已单独处理）
+  app.on('child-process-gone', (event, details) => {
+    if (details?.type === 'renderer') return;
+    recordSystemIssue('辅助进程异常', `进程类型 ${details?.type || 'unknown'} 退出(${details?.reason || 'unknown'})`);
+  });
   while (pendingToasts.length) showToast(pendingToasts.shift());
 
   app.on('activate', () => {
@@ -1598,6 +1650,54 @@ ipcMain.handle('query-records', (event, params) => {
   const records = db.queryRecords(params || {});
   const total = db.countRecords(params || {});
   return { records, total };
+});
+
+// ============ 录像下载异常面板 ============
+// 现场人员不盯界面，异常按原因分类汇总在此，事后在这里定位与处理。
+function classifyVideoFailure(message) {
+  const s = String(message || '');
+  if (s.includes('未绑定工作台设备')) return { key: 'no-workspace', label: '无工作台（遗留数据）', canRetry: false };
+  if (s.includes('未配置录像通道') || s.includes('未绑定录像设备')) return { key: 'no-channel', label: '工作台未配置录像', canRetry: false };
+  if (s.includes('下载超时')) return { key: 'timeout', label: '下载超时', canRetry: true };
+  if (s.includes('后端请求失败')) return { key: 'backend-request', label: '后端请求失败', canRetry: true };
+  if (s.includes('后端返回失败')) return { key: 'backend-failed', label: '后端返回失败', canRetry: true };
+  return { key: 'other', label: '其他原因', canRetry: true };
+}
+
+ipcMain.handle('video-failures-summary', () => {
+  if (!db) return { ok: false, message: 'db not ready' };
+  const rows = db.queryRecords({ videoStatus: 'failed', page: 1, pageSize: 500, onlyDeleted: false });
+  const total = db.countRecords({ videoStatus: 'failed', onlyDeleted: false });
+  const groupsMap = new Map();
+  for (const r of rows) {
+    const cls = classifyVideoFailure(r.video_message);
+    if (!groupsMap.has(cls.key)) {
+      groupsMap.set(cls.key, { key: cls.key, label: cls.label, canRetry: cls.canRetry, count: 0, allIds: [], items: [] });
+    }
+    const g = groupsMap.get(cls.key);
+    g.count += 1;
+    g.allIds.push(r.id);
+    if (g.items.length < 20) {
+      g.items.push({ id: r.id, barcode: r.barcode, scanned_at: r.scanned_at, message: r.video_message || '' });
+    }
+  }
+  return {
+    ok: true,
+    total,
+    truncated: total > rows.length,
+    groups: Array.from(groupsMap.values()).sort((a, b) => b.count - a.count)
+  };
+});
+
+// 软件运行异常：界面（含白屏自动恢复后）拉取展示；"知道了"后不再提醒
+ipcMain.handle('get-system-issues', () => ({
+  ok: true,
+  issues: systemIssues.slice(-100),
+  unread: systemIssues.filter((i) => i.ts > systemIssuesReadAt).length
+}));
+ipcMain.handle('mark-system-issues-read', () => {
+  systemIssuesReadAt = Date.now();
+  return { ok: true };
 });
 
 ipcMain.handle('get-runtime-info', () => {
@@ -2109,6 +2209,13 @@ ipcMain.handle('set-auto-restart', (event, params) => {
 });
 
 
+// 批量补下载候选：必须有真实存在的工作台（有工位才下载）。
+// 无工作台的遗留记录跳过，不反复写"失败"，保持静默。
+function hasWorkspaceForRecord(r) {
+  const d = Number(r?.device_id);
+  return Number.isFinite(d) && d > 0 && !!db.getDeviceById(d);
+}
+
 // 批量补下载：对当前筛选条件下"无视频且非成功"的记录重新提交下载（上限 300 条）
 ipcMain.handle('retry-video-batch', (event, params) => {
   const filter = params && typeof params === 'object' ? params : {};
@@ -2123,10 +2230,10 @@ ipcMain.handle('retry-video-batch', (event, params) => {
     page: 1,
     pageSize: 50
   });
-  const candidates = rows.filter((r) => !r.deleted && !String(r.video_path || '').trim() && String(r.video_status || '') !== '成功');
+  const candidates = rows.filter((r) => !r.deleted && !String(r.video_path || '').trim() && String(r.video_status || '') !== '成功' && hasWorkspaceForRecord(r));
   if (!candidates.length) return { ok: true, submitted: 0 };
 
-  console.log(`[VideoRetry] 批量补下载 ${candidates.length} 条（按当前筛选条件）`);
+  console.log(`[VideoRetry] 批量补下载 ${candidates.length} 条（按当前筛选条件；跳过无工作台/已成功/已下载 ${rows.length - candidates.length} 条）`);
   showToast(`正在补下载 ${candidates.length} 条视频…（每条间隔 8 秒，防止 NVR 登录锁定）`);
   candidates.forEach((r, idx) => {
     setTimeout(() => {
@@ -2152,7 +2259,7 @@ ipcMain.handle('retry-video-ids', (event, params) => {
   const candidates = [];
   for (const id of ids) {
     const r = db.getRecordById(id);
-    if (r && !r.deleted && !String(r.video_path || '').trim() && String(r.video_status || '') !== '成功') {
+    if (r && !r.deleted && !String(r.video_path || '').trim() && String(r.video_status || '') !== '成功' && hasWorkspaceForRecord(r)) {
       candidates.push(r);
     }
   }

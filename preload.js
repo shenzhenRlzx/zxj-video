@@ -45,5 +45,8 @@ contextBridge.exposeInMainWorld('api', {
   getAutoRestart: () => ipcRenderer.invoke('get-auto-restart'),
   setAutoRestart: (config) => ipcRenderer.invoke('set-auto-restart', config || {}),
   retryVideoBatch: (params) => ipcRenderer.invoke('retry-video-batch', params || {}),
-  retryVideoIds: (ids) => ipcRenderer.invoke('retry-video-ids', { ids: ids || [] })
+  retryVideoIds: (ids) => ipcRenderer.invoke('retry-video-ids', { ids: ids || [] }),
+  videoFailuresSummary: () => ipcRenderer.invoke('video-failures-summary'),
+  getSystemIssues: () => ipcRenderer.invoke('get-system-issues'),
+  markSystemIssuesRead: () => ipcRenderer.invoke('mark-system-issues-read')
 });

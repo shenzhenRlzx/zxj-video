@@ -657,6 +657,75 @@ tbody tr:hover {
   white-space: nowrap;
 }
 
+/* 录像下载异常徽章与原因面板：固定右上角的小徽章，不占版面 */
+.video-failures {
+  position: fixed;
+  top: 10px;
+  right: 12px;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  background: #fdecea;
+  border: 1px solid #f5c6c2;
+  border-radius: 12px;
+  color: #b71c1c;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.10);
+}
+.video-failures:hover { background: #fbdcda; }
+.failures-badge {
+  background: #e53935;
+  color: #fff;
+  font-weight: 600;
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 12px;
+}
+.failures-group { margin-bottom: 14px; }
+.failures-group-head { font-weight: 600; margin-bottom: 6px; }
+.failures-group-fixed { color: #8d6e63; }
+.failures-list {
+  margin: 0 0 4px;
+  padding-left: 18px;
+  font-size: 12px;
+  color: #555;
+  line-height: 1.7;
+}
+.failures-more { font-size: 12px; color: #999; }
+
+/* 软件运行异常徽章（黄）叠在业务异常徽章下方 */
+.system-issues {
+  position: fixed;
+  top: 40px;
+  right: 12px;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  background: #fff8e1;
+  border: 1px solid #ffe08a;
+  border-radius: 12px;
+  color: #8d6e00;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.10);
+}
+.system-issues:hover { background: #fff3c4; }
+.issues-badge {
+  background: #f9a825;
+  color: #fff;
+  font-weight: 600;
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 12px;
+}
+
 /* 未知设备降级提示：不弹眼的角落小灰字，点击跳工作台管理页 */
 .unknown-hint {
   display: block;

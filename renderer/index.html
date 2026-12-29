@@ -27,6 +27,16 @@
 
   <a id="unknownHint" class="unknown-hint hidden" href="devices.html" title="点击前往工作台管理页查看详情"></a>
 
+  <div id="videoFailuresBar" class="video-failures hidden">
+    <span id="videoFailuresCount" class="failures-badge">0</span>
+    <span>录像异常</span>
+  </div>
+
+  <div id="systemIssuesBar" class="system-issues hidden">
+    <span id="systemIssuesCount" class="issues-badge">0</span>
+    <span>软件异常</span>
+  </div>
+
   <section class="latest">
     <div class="latest-card">
       <div class="label">最近扫码</div>
@@ -103,6 +113,28 @@
       <div class="modal-actions">
         <button id="cancelDeleteBtn" class="modal-cancel">取消</button>
         <button id="confirmDeleteBtn" class="modal-confirm">删除</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="failuresModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-title">录像下载异常</div>
+      <div class="modal-body" id="failuresBody">加载中...</div>
+      <div class="modal-actions">
+        <button id="retryFailuresBtn" class="modal-confirm">重试可处理项</button>
+        <button id="closeFailuresBtn" class="modal-cancel">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="systemIssuesModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-title">软件运行异常</div>
+      <div class="modal-body" id="systemIssuesBody"></div>
+      <div class="modal-actions">
+        <button id="ackSystemIssuesBtn" class="modal-confirm">知道了</button>
+        <button id="closeSystemIssuesBtn" class="modal-cancel">关闭</button>
       </div>
     </div>
   </div>
