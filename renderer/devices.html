@@ -52,10 +52,6 @@
         </select>
         <input id="deviceNameInput" type="text" placeholder="工作台名称(可选)" />
         <input id="deviceIdentifierInput" type="text" placeholder="IP / COM口" />
-        <select id="videoDeviceSelect"></select>
-        <select id="deviceChannelSelect">
-          <option value="">录像通道(先选录像设备)</option>
-        </select>
         <button id="addDeviceBtn">添加</button>
       </div>
       <div class="devices-table-wrapper">
@@ -97,17 +93,48 @@
     <div class="modal-card">
       <div class="modal-title">编辑工作台</div>
       <div class="modal-body">
-        <div class="filters">
+        <div class="edit-field">
+          <span class="edit-field-label">设备类型</span>
           <select id="editDeviceTypeSelect">
             <option value="tcp">TCP 扫码枪</option>
             <option value="usb">USB 虚拟串口</option>
           </select>
-          <input id="editDeviceNameInput" type="text" placeholder="工作台名称(可选)" />
-          <input id="editDeviceIdentifierInput" type="text" placeholder="IP / COM口" />
-          <select id="editVideoDeviceSelect"></select>
-          <select id="editDeviceChannelSelect">
-            <option value="">录像通道(先选录像设备)</option>
-          </select>
+        </div>
+        <div class="edit-field">
+          <span class="edit-field-label">工作台名称</span>
+          <input id="editDeviceNameInput" type="text" placeholder="可选" />
+        </div>
+        <div class="edit-field">
+          <span class="edit-field-label">标识（IP / COM 口）</span>
+          <input id="editDeviceIdentifierInput" type="text" placeholder="TCP 扫码枪填 IP，USB 填 COM 口" />
+        </div>
+        <div class="edit-field">
+          <span class="edit-field-label">扫码前录制</span>
+          <input id="editClipBeforeInput" type="number" inputmode="numeric" min="0" max="3600" step="1" />
+          <span class="edit-field-label">秒</span>
+        </div>
+        <div class="edit-field">
+          <span class="edit-field-label">扫码后录制</span>
+          <input id="editClipAfterInput" type="number" inputmode="numeric" min="0" max="3600" step="1" />
+          <span class="edit-field-label">秒</span>
+        </div>
+        <div class="bindings-block">
+          <div class="bindings-title" id="bindingsTitle">相机绑定</div>
+          <div class="compose-mode-row" id="composeModeRow" style="display:none">
+            <span class="compose-mode-label">多路合成方式</span>
+            <select id="editComposeModeSelect">
+              <option value="pip">画中画（主画面+右上角小窗）</option>
+              <option value="grid">宫格同屏（等分铺满）</option>
+              <option value="sequence">顺序拼接（首尾相接）</option>
+            </select>
+          </div>
+          <div class="binding-header" id="bindingHeader">
+            <span>录像设备</span>
+            <span>通道</span>
+            <span></span>
+          </div>
+          <div id="bindingRows"></div>
+          <button id="addBindingRowBtn" type="button" class="secondary bindings-add-btn">+ 添加相机</button>
         </div>
       </div>
       <div class="modal-actions">
@@ -129,13 +156,8 @@
           </select>
           <label class="live-toggle"><input id="autoReconnectChk" type="checkbox" checked /> 自动重连</label>
           <button id="fullscreenBtn" class="secondary">全屏</button>
-          <div class="live-metrics">
-            <span id="liveLatency">延迟: --</span>
-            <span id="liveRetry">重连: 0</span>
-          </div>
         </div>
-        <video id="livePreviewVideo" class="live-video" controls muted autoplay playsinline></video>
-        <div id="livePreviewStatus" class="status-text" style="margin-top: 8px;">未播放</div>
+        <div id="liveGrid" class="live-grid"></div>
       </div>
       <div class="modal-actions">
         <button id="startLivePreviewBtn" class="secondary">播放</button>

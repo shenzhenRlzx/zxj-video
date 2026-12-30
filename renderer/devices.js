@@ -3,8 +3,6 @@ const devicesBodyEl = document.getElementById('devicesBody');
 const deviceTypeSelectEl = document.getElementById('deviceTypeSelect');
 const deviceNameInputEl = document.getElementById('deviceNameInput');
 const deviceIdentifierInputEl = document.getElementById('deviceIdentifierInput');
-const videoDeviceSelectEl = document.getElementById('videoDeviceSelect');
-const deviceChannelSelectEl = document.getElementById('deviceChannelSelect');
 const addDeviceBtnEl = document.getElementById('addDeviceBtn');
 const connectEnabledBtnEl = document.getElementById('connectEnabledBtn');
 const disconnectAllBtnEl = document.getElementById('disconnectAllBtn');
@@ -19,15 +17,30 @@ const editDeviceModalEl = document.getElementById('editDeviceModal');
 const editDeviceTypeSelectEl = document.getElementById('editDeviceTypeSelect');
 const editDeviceNameInputEl = document.getElementById('editDeviceNameInput');
 const editDeviceIdentifierInputEl = document.getElementById('editDeviceIdentifierInput');
-const editVideoDeviceSelectEl = document.getElementById('editVideoDeviceSelect');
-const editDeviceChannelSelectEl = document.getElementById('editDeviceChannelSelect');
 const cancelEditDeviceBtnEl = document.getElementById('cancelEditDeviceBtn');
 const saveEditDeviceBtnEl = document.getElementById('saveEditDeviceBtn');
+const bindingRowsEl = document.getElementById('bindingRows');
+const addBindingRowBtnEl = document.getElementById('addBindingRowBtn');
+const editComposeModeSelectEl = document.getElementById('editComposeModeSelect');
+const composeModeRowEl = document.getElementById('composeModeRow');
+const bindingsTitleEl = document.getElementById('bindingsTitle');
+const bindingHeaderEl = document.getElementById('bindingHeader');
+const editClipBeforeInputEl = document.getElementById('editClipBeforeInput');
+const editClipAfterInputEl = document.getElementById('editClipAfterInput');
+
+// 录像窗口默认值（与主进程 DEFAULT_CLIP_BEFORE/AFTER_SECONDS 一致）
+const DEFAULT_CLIP_BEFORE_SECONDS = 5;
+const DEFAULT_CLIP_AFTER_SECONDS = 55;
+
+function readClipSecondsInput(inputEl) {
+  const raw = String(inputEl?.value || '').trim();
+  const n = Number(raw);
+  if (raw === '' || !Number.isFinite(n) || n < 0 || n > 3600) return null;
+  return Math.round(n);
+}
 
 const livePreviewModalEl = document.getElementById('livePreviewModal');
 const livePreviewTitleEl = document.getElementById('livePreviewTitle');
-let livePreviewVideoEl = document.getElementById('livePreviewVideo');
-const livePreviewStatusEl = document.getElementById('livePreviewStatus');
 const startLivePreviewBtnEl = document.getElementById('startLivePreviewBtn');
 const stopLivePreviewBtnEl = document.getElementById('stopLivePreviewBtn');
 const closeLivePreviewBtnEl = document.getElementById('closeLivePreviewBtn');
@@ -35,13 +48,12 @@ const toggleMuteBtnEl = document.getElementById('toggleMuteBtn');
 const streamTypeSelectEl = document.getElementById('streamTypeSelect');
 const autoReconnectChkEl = document.getElementById('autoReconnectChk');
 const fullscreenBtnEl = document.getElementById('fullscreenBtn');
-const liveLatencyEl = document.getElementById('liveLatency');
-const liveRetryEl = document.getElementById('liveRetry');
 const toastEl = document.getElementById('toast');
 
 let videoDevices = [];
 let logText = '';
 let editingDevice = null;
+let editingBindings = []; // [{video_device_id, channel_id}]
 const channelsCache = new Map(); // videoDeviceId -> channels[]
 
 let toastTimer = null;
@@ -77,38 +89,15 @@ function ensureFlvJsLoaded() {
   return flvJsLoadPromise;
 }
 
-let liveFlvPlayer = null;
-let liveCurrentChannel = null;
+// ============ 实时预览：多路网格 ============
+// 每个绑定的通道一个会话（视频元素 + flv.js 播放器），同屏播放，码流类型全局统一
+let liveSessions = []; // [{ videoEl, statusEl, item, player, errorHandler, retryCount, reconnectTimer, watchdogTimer, opening }]
+let liveBaseItems = null;
+let livePreviewTitleText = '';
 let liveCurrentOrigin = null;
-let liveBaseFlvUrl = null;
-let liveRetryCount = 0;
-let liveReconnectTimer = null;
-let liveMetricsTimer = null;
-let liveErrorHandler = null;
-let liveWatchdogTimer = null;
-let liveOpening = false;
-let liveVideoHandlers = null;
-let liveCurrentVideoDeviceId = null;
 
-function setLiveStatus(text) {
-  if (livePreviewStatusEl) livePreviewStatusEl.textContent = String(text || '');
-}
-
-function resetLiveVideoElement() {
-  if (!livePreviewVideoEl) return;
-  const parent = livePreviewVideoEl.parentNode;
-  if (!parent) return;
-  const fresh = livePreviewVideoEl.cloneNode(false);
-  parent.replaceChild(fresh, livePreviewVideoEl);
-  livePreviewVideoEl = fresh;
-}
-
-function setLiveRetry(count) {
-  if (liveRetryEl) liveRetryEl.textContent = `重连: ${Number(count) || 0}`;
-}
-
-function setLiveLatencyText(text) {
-  if (liveLatencyEl) liveLatencyEl.textContent = String(text || '延迟: --');
+function setCellStatus(session, text) {
+  if (session?.statusEl) session.statusEl.textContent = String(text || '');
 }
 
 function buildFlvUrlWithStreamType(rawUrl, streamType) {
@@ -122,259 +111,221 @@ function buildFlvUrlWithStreamType(rawUrl, streamType) {
 }
 
 function updateMuteButton() {
-  if (!toggleMuteBtnEl || !livePreviewVideoEl) return;
-  toggleMuteBtnEl.textContent = livePreviewVideoEl.muted ? '取消静音' : '静音';
+  if (!toggleMuteBtnEl) return;
+  const first = liveSessions[0]?.videoEl;
+  toggleMuteBtnEl.textContent = first?.muted ? '取消静音' : '静音';
 }
 
-function startMetrics() {
-  if (!livePreviewVideoEl) return;
-  if (liveMetricsTimer) clearInterval(liveMetricsTimer);
-  liveMetricsTimer = setInterval(() => {
+function destroySessionPlayer(session) {
+  if (session.reconnectTimer) {
+    clearTimeout(session.reconnectTimer);
+    session.reconnectTimer = null;
+  }
+  if (session.watchdogTimer) {
+    clearInterval(session.watchdogTimer);
+    session.watchdogTimer = null;
+  }
+  if (session.player) {
     try {
-      const v = livePreviewVideoEl;
-      if (!v || v.readyState === 0) {
-        setLiveLatencyText('延迟: --');
-        return;
+      if (session.errorHandler && typeof session.player.off === 'function' && window.flvjs?.Events?.ERROR) {
+        session.player.off(window.flvjs.Events.ERROR, session.errorHandler);
       }
-      const b = v.buffered;
-      if (!b || b.length === 0) {
-        setLiveLatencyText('延迟: --');
-        return;
-      }
-      const end = b.end(b.length - 1);
-      const cur = v.currentTime || 0;
-      const lag = Math.max(0, end - cur);
-      setLiveLatencyText(`延迟: ${lag.toFixed(1)}s`);
-    } catch (e) {
-      setLiveLatencyText('延迟: --');
-    }
-  }, 500);
-}
-
-function stopMetrics() {
-  if (liveMetricsTimer) clearInterval(liveMetricsTimer);
-  liveMetricsTimer = null;
-  setLiveLatencyText('延迟: --');
-}
-
-function clearReconnectTimer() {
-  if (liveReconnectTimer) clearTimeout(liveReconnectTimer);
-  liveReconnectTimer = null;
-}
-
-function clearWatchdogTimer() {
-  if (liveWatchdogTimer) clearInterval(liveWatchdogTimer);
-  liveWatchdogTimer = null;
-}
-
-function clearVideoHandlers() {
-  if (!livePreviewVideoEl || !liveVideoHandlers) return;
-  try {
-    livePreviewVideoEl.removeEventListener('playing', liveVideoHandlers.onPlaying);
-    livePreviewVideoEl.removeEventListener('waiting', liveVideoHandlers.onWaiting);
-    livePreviewVideoEl.removeEventListener('stalled', liveVideoHandlers.onStalled);
-    livePreviewVideoEl.removeEventListener('error', liveVideoHandlers.onError);
-  } catch (e) {}
-  liveVideoHandlers = null;
-}
-
-function shouldAutoReconnect() {
-  return !!autoReconnectChkEl?.checked;
-}
-
-function scheduleReconnect({ force } = {}) {
-  if (!liveBaseFlvUrl) return;
-  if (!shouldAutoReconnect()) return;
-  if (liveReconnectTimer) return;
-  if (liveOpening && !force) return;
-  liveRetryCount += 1;
-  setLiveRetry(liveRetryCount);
-  setLiveStatus(`连接异常，${Math.min(10, 2 + liveRetryCount)}秒后重连...`);
-  const delayMs = Math.min(10_000, (2_000 + liveRetryCount * 1_000));
-  liveReconnectTimer = setTimeout(() => {
-    liveReconnectTimer = null;
-    const streamType = Number(streamTypeSelectEl?.value || 2) || 2;
-    const nextUrl = buildFlvUrlWithStreamType(liveBaseFlvUrl, streamType);
-    openLivePreview({ title: livePreviewTitleEl?.textContent || '实时预览', flvUrl: nextUrl, channelId: liveCurrentChannel, videoDeviceId: liveCurrentVideoDeviceId, isReconnect: true });
-  }, delayMs);
-}
-
-async function probeStream(urlString) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 3500);
-  try {
-    const res = await fetch(urlString, { method: 'GET', signal: ctrl.signal });
-    if (!res.ok) return { ok: false, message: `HTTP ${res.status}` };
-    const ct = String(res.headers.get('content-type') || '').toLowerCase();
-    if (ct && !ct.includes('video/x-flv') && !ct.includes('application/octet-stream')) {
-      return { ok: false, message: `content-type=${ct || 'unknown'}` };
-    }
-    if (res.body && typeof res.body.getReader === 'function') {
-      const reader = res.body.getReader();
-      const r = await reader.read();
-      try { reader.cancel(); } catch (e) {}
-      if (!r || !r.value || r.value.length === 0) return { ok: false, message: 'no data' };
-    }
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, message: e?.name === 'AbortError' ? 'timeout' : (e?.message || String(e)) };
-  } finally {
-    clearTimeout(timer);
+      session.player.pause();
+      session.player.unload();
+      session.player.detachMediaElement();
+      session.player.destroy();
+    } catch (e) {}
+    session.player = null;
+    session.errorHandler = null;
+  }
+  if (session.videoEl) {
+    try {
+      session.videoEl.pause();
+      session.videoEl.removeAttribute('src');
+      session.videoEl.load();
+    } catch (e) {}
   }
 }
 
 async function stopLivePreview({ preserve } = {}) {
-  clearReconnectTimer();
-  clearWatchdogTimer();
-  stopMetrics();
-  clearVideoHandlers();
-  liveOpening = false;
-  if (liveFlvPlayer) {
-    try {
-      if (liveErrorHandler && typeof liveFlvPlayer.off === 'function' && window.flvjs?.Events?.ERROR) {
-        liveFlvPlayer.off(window.flvjs.Events.ERROR, liveErrorHandler);
-      }
-      liveFlvPlayer.pause();
-      liveFlvPlayer.unload();
-      liveFlvPlayer.detachMediaElement();
-      liveFlvPlayer.destroy();
-    } catch (e) {}
-    liveFlvPlayer = null;
-    liveErrorHandler = null;
-  }
-  if (livePreviewVideoEl) {
-    try {
-      livePreviewVideoEl.pause();
-      livePreviewVideoEl.removeAttribute('src');
-      livePreviewVideoEl.load();
-    } catch (e) {}
-  }
-  resetLiveVideoElement();
-  if (liveCurrentOrigin && liveCurrentChannel != null) {
-    try {
-      await fetch(`${liveCurrentOrigin}/live/stop?channel=${encodeURIComponent(liveCurrentChannel)}`, { method: 'POST' });
-    } catch (e) {}
-  }
+  liveSessions.forEach((s) => {
+    destroySessionPlayer(s);
+    if (liveCurrentOrigin && s.item?.channelId != null) {
+      try {
+        fetch(`${liveCurrentOrigin}/live/stop?channel=${encodeURIComponent(s.item.channelId)}`, { method: 'POST' }).catch(() => {});
+      } catch (e) {}
+    }
+  });
+  liveSessions = [];
   if (!preserve) {
-    liveCurrentChannel = null;
+    liveBaseItems = null;
+    livePreviewTitleText = '';
     liveCurrentOrigin = null;
-    liveBaseFlvUrl = null;
-    liveCurrentVideoDeviceId = null;
   }
-  liveRetryCount = 0;
-  setLiveRetry(0);
-  setLiveStatus('已停止');
 }
 
-async function openLivePreview({ title, flvUrl, channelId, videoDeviceId, isReconnect } = {}) {
-  if (!livePreviewModalEl || !livePreviewVideoEl) return;
+function scheduleSessionReconnect(session, { force } = {}) {
+  if (!session.item?.flvUrl) return;
+  if (!autoReconnectChkEl?.checked) return;
+  if (session.reconnectTimer) return;
+  if (session.opening && !force) return;
+  session.retryCount += 1;
+  setCellStatus(session, `连接异常，重连中(${session.retryCount})`);
+  const delayMs = Math.min(10_000, 2_000 + session.retryCount * 1_000);
+  session.reconnectTimer = setTimeout(() => {
+    session.reconnectTimer = null;
+    connectSession(session);
+  }, delayMs);
+}
+
+function connectSession(session) {
+  if (!session.item?.flvUrl || !session.videoEl) return;
+  const streamType = Number(streamTypeSelectEl?.value || 2) || 2;
+  const realUrl = buildFlvUrlWithStreamType(session.item.flvUrl, streamType);
+  session.opening = true;
+  setCellStatus(session, '连接中...');
+  try {
+    session.videoEl.autoplay = true;
+    session.videoEl.muted = true;
+    session.videoEl.playsInline = true;
+    session.videoEl.setAttribute('playsinline', '');
+    session.player = window.flvjs.createPlayer(
+      { type: 'flv', url: String(realUrl), isLive: true, hasAudio: false, hasVideo: true, cors: true },
+      { enableWorker: false, enableStashBuffer: false, stashInitialSize: 0, isLive: true, autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 30, autoCleanupMinBackwardDuration: 15 }
+    );
+    session.player.attachMediaElement(session.videoEl);
+    session.player.load();
+    const p = session.player.play?.();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+    setCellStatus(session, '缓冲中...');
+    if (window.flvjs?.Events?.METADATA_ARRIVED) {
+      session.player.on(window.flvjs.Events.METADATA_ARRIVED, () => {
+        session.opening = false;
+        setCellStatus(session, '播放中');
+      });
+    }
+    if (window.flvjs?.Events?.LOADING_COMPLETE) {
+      session.player.on(window.flvjs.Events.LOADING_COMPLETE, () => {
+        if (session.videoEl?.readyState < 2) {
+          session.opening = false;
+          scheduleSessionReconnect(session, { force: true });
+        }
+      });
+    }
+    session.errorHandler = (_type, detail, info) => {
+      const parts = [];
+      if (detail != null) parts.push(String(detail));
+      if (info != null) parts.push(String(info));
+      const extraMsg = parts.length ? ` (${parts.join(' ')})` : '';
+      setCellStatus(session, `播放器错误${extraMsg}`);
+      session.opening = false;
+      scheduleSessionReconnect(session, { force: true });
+    };
+    if (window.flvjs?.Events?.ERROR) {
+      session.player.on(window.flvjs.Events.ERROR, session.errorHandler);
+    }
+    const handlers = {
+      onPlaying: () => {
+        session.opening = false;
+        setCellStatus(session, '播放中');
+      },
+      onWaiting: () => setCellStatus(session, '缓冲中...'),
+      onStalled: () => {
+        session.opening = false;
+        scheduleSessionReconnect(session, { force: true });
+      },
+      onError: () => {
+        session.opening = false;
+        scheduleSessionReconnect(session, { force: true });
+      }
+    };
+    session.videoEl.addEventListener('playing', handlers.onPlaying);
+    session.videoEl.addEventListener('waiting', handlers.onWaiting);
+    session.videoEl.addEventListener('stalled', handlers.onStalled);
+    session.videoEl.addEventListener('error', handlers.onError);
+    const startedAt = Date.now();
+    session.watchdogTimer = setInterval(() => {
+      if (!session.videoEl) return;
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < 8000) return;
+      const b = session.videoEl.buffered;
+      const hasBuf = b && b.length > 0;
+      if (session.videoEl.readyState < 2 && !hasBuf) {
+        scheduleSessionReconnect(session, { force: true });
+      }
+    }, 1000);
+  } catch (e) {
+    setCellStatus(session, `播放失败: ${e?.message || String(e)}`);
+    session.opening = false;
+    scheduleSessionReconnect(session, { force: true });
+  }
+}
+
+async function openLivePreview({ title, items } = {}) {
+  if (!livePreviewModalEl) return;
+  const list = (Array.isArray(items) ? items : []).filter((it) => it && it.flvUrl);
+  if (!list.length) {
+    showToast('没有可播放的实时流');
+    return;
+  }
   const ok = await ensureFlvJsLoaded();
   if (!ok || !window.flvjs || typeof window.flvjs.isSupported !== 'function' || !window.flvjs.isSupported()) {
     showToast('当前环境不支持 HTTP-FLV 播放');
     return;
   }
   await stopLivePreview();
-  resetLiveVideoElement();
 
-  if (livePreviewTitleEl) livePreviewTitleEl.textContent = title || '实时预览';
+  liveBaseItems = list;
+  livePreviewTitleText = title || '实时预览';
+  if (livePreviewTitleEl) livePreviewTitleEl.textContent = livePreviewTitleText;
   livePreviewModalEl.classList.remove('hidden');
-  setLiveStatus('连接中...');
-  liveOpening = true;
-  if (!isReconnect) {
-    liveRetryCount = 0;
-    setLiveRetry(0);
-  }
-  liveBaseFlvUrl = String(flvUrl || '');
 
   let origin = null;
   try {
-    const u = new URL(String(flvUrl));
-    origin = u.origin;
+    origin = new URL(String(list[0].flvUrl)).origin;
   } catch (e) {}
   liveCurrentOrigin = origin;
-  liveCurrentChannel = channelId;
-  liveCurrentVideoDeviceId = videoDeviceId;
 
-  try {
-    const streamType = Number(streamTypeSelectEl?.value || 2) || 2;
-    const realUrl = buildFlvUrlWithStreamType(flvUrl, streamType);
-    livePreviewVideoEl.autoplay = true;
-    livePreviewVideoEl.muted = true;
-    livePreviewVideoEl.playsInline = true;
-    livePreviewVideoEl.setAttribute('playsinline', '');
-    liveFlvPlayer = window.flvjs.createPlayer(
-      { type: 'flv', url: String(realUrl), isLive: true, hasAudio: false, hasVideo: true, cors: true },
-      { enableWorker: false, enableStashBuffer: false, stashInitialSize: 0, isLive: true, autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 30, autoCleanupMinBackwardDuration: 15 }
-    );
-    liveFlvPlayer.attachMediaElement(livePreviewVideoEl);
-    liveFlvPlayer.load();
-    updateMuteButton();
-    const p = liveFlvPlayer.play?.();
-    if (p && typeof p.catch === 'function') p.catch(() => {});
-    setLiveStatus('缓冲中...');
-    startMetrics();
-    if (window.flvjs?.Events?.METADATA_ARRIVED) {
-      liveFlvPlayer.on(window.flvjs.Events.METADATA_ARRIVED, () => {
-        liveOpening = false;
-        setLiveStatus('播放中');
-      });
-    }
-    if (window.flvjs?.Events?.LOADING_COMPLETE) {
-      liveFlvPlayer.on(window.flvjs.Events.LOADING_COMPLETE, () => {
-        if (livePreviewVideoEl?.readyState < 2) {
-          liveOpening = false;
-          scheduleReconnect({ force: true });
-        }
-      });
-    }
-    if (window.flvjs?.Events?.ERROR) {
-      liveErrorHandler = (_type, detail, info) => {
-        const parts = [];
-        if (detail != null) parts.push(String(detail));
-        if (info != null) parts.push(String(info));
-        const extraMsg = parts.length ? ` (${parts.join(' ')})` : '';
-        setLiveStatus(`播放器错误${extraMsg}`);
-        liveOpening = false;
-        scheduleReconnect({ force: true });
-      };
-      liveFlvPlayer.on(window.flvjs.Events.ERROR, liveErrorHandler);
-    }
-    liveVideoHandlers = {
-      onPlaying: () => {
-        liveOpening = false;
-        setLiveStatus('播放中');
-      },
-      onWaiting: () => setLiveStatus('缓冲中...'),
-      onStalled: () => {
-        liveOpening = false;
-        scheduleReconnect({ force: true });
-      },
-      onError: () => {
-        liveOpening = false;
-        scheduleReconnect({ force: true });
-      }
-    };
-    livePreviewVideoEl.addEventListener('playing', liveVideoHandlers.onPlaying);
-    livePreviewVideoEl.addEventListener('waiting', liveVideoHandlers.onWaiting);
-    livePreviewVideoEl.addEventListener('stalled', liveVideoHandlers.onStalled);
-    livePreviewVideoEl.addEventListener('error', liveVideoHandlers.onError);
-
-    const startedAt = Date.now();
-    liveWatchdogTimer = setInterval(() => {
-      if (!livePreviewVideoEl) return;
-      const elapsed = Date.now() - startedAt;
-      if (elapsed < 8000) return;
-      const b = livePreviewVideoEl.buffered;
-      const hasBuf = b && b.length > 0;
-      if (livePreviewVideoEl.readyState < 2 && !hasBuf) {
-        scheduleReconnect({ force: true });
-      }
-    }, 1000);
-  } catch (e) {
-    setLiveStatus(`播放失败: ${e?.message || String(e)}`);
-    liveOpening = false;
-    scheduleReconnect({ force: true });
+  const grid = document.getElementById('liveGrid');
+  if (grid) {
+    grid.innerHTML = '';
+    grid.classList.toggle('multi', list.length > 1);
   }
+  list.forEach((item) => {
+    const cell = document.createElement('div');
+    cell.className = 'live-cell';
+    const label = document.createElement('div');
+    label.className = 'live-cell-title';
+    label.textContent = item.label || `通道 ${item.channelId}`;
+    const video = document.createElement('video');
+    video.className = 'live-video-cell';
+    video.controls = true;
+    video.muted = true;
+    video.autoplay = true;
+    video.playsInline = true;
+    video.setAttribute('playsinline', '');
+    const status = document.createElement('div');
+    status.className = 'live-cell-status';
+    status.textContent = '未播放';
+    cell.appendChild(label);
+    cell.appendChild(video);
+    cell.appendChild(status);
+    if (grid) grid.appendChild(cell);
+    const session = {
+      videoEl: video,
+      statusEl: status,
+      item,
+      player: null,
+      errorHandler: null,
+      retryCount: 0,
+      reconnectTimer: null,
+      watchdogTimer: null,
+      opening: false
+    };
+    liveSessions.push(session);
+    connectSession(session);
+  });
+  updateMuteButton();
 }
 
 function formatLogEntry(entry) {
@@ -429,50 +380,6 @@ function videoDeviceNameById(id) {
   return found?.name || `ID:${safeId}`;
 }
 
-function renderVideoDeviceSelect() {
-  if (!videoDeviceSelectEl) return;
-  const currentValue = videoDeviceSelectEl.value;
-  videoDeviceSelectEl.innerHTML = '';
-  const optNone = document.createElement('option');
-  optNone.value = '';
-  optNone.textContent = '录像设备(可选)';
-  videoDeviceSelectEl.appendChild(optNone);
-  videoDevices.forEach((d) => {
-    const opt = document.createElement('option');
-    opt.value = String(d.id);
-    const enabled = Boolean(d.enabled);
-    opt.textContent = enabled ? d.name : `${d.name} (已禁用)`;
-    if (!enabled) opt.disabled = true;
-    videoDeviceSelectEl.appendChild(opt);
-  });
-  const hasValue = Array.from(videoDeviceSelectEl.options).some((o) => o.value === currentValue);
-  videoDeviceSelectEl.value = hasValue ? currentValue : '';
-}
-
-function renderChannelSelect(selectEl, channels, placeholder) {
-  if (!selectEl) return;
-  const currentValue = selectEl.value;
-  selectEl.innerHTML = '';
-  const optNone = document.createElement('option');
-  optNone.value = '';
-  optNone.textContent = placeholder || '录像通道';
-  selectEl.appendChild(optNone);
-  const list = Array.isArray(channels) ? channels : [];
-  list.forEach((ch) => {
-    const opt = document.createElement('option');
-    const id = String(ch.id || '').trim();
-    opt.value = id;
-    const name = ch.name ? ` (${String(ch.name).trim()})` : '';
-    const online = ch?.online;
-    const statusText = online === true ? '在线' : online === false ? '离线' : '未知';
-    opt.textContent = `${id}${name} - ${statusText}`;
-    if (online === false) opt.disabled = true;
-    selectEl.appendChild(opt);
-  });
-  const hasValue = Array.from(selectEl.options).some((o) => o.value === currentValue);
-  selectEl.value = hasValue ? currentValue : '';
-}
-
 async function loadChannelsForVideoDevice(videoDeviceId) {
   const safeId = Number(videoDeviceId);
   if (!Number.isFinite(safeId)) return [];
@@ -483,60 +390,154 @@ async function loadChannelsForVideoDevice(videoDeviceId) {
   return list;
 }
 
-async function refreshAddChannelOptions() {
-  if (!deviceChannelSelectEl) return;
-  const videoDeviceId = String(videoDeviceSelectEl?.value || '').trim();
-  const safeId = Number(videoDeviceId);
-  if (!Number.isFinite(safeId)) {
-    renderChannelSelect(deviceChannelSelectEl, [], '录像通道(先选录像设备)');
-    return;
+// ============ 编辑弹窗：多相机绑定行 ============
+// 每行 = 一路相机（录像设备 + 通道号）。通道从该设备的通道列表下拉选择。
+// 绑定 ≥2 路时显示合成方式选择，说明文字随合成方式联动；单路无需合成
+const BINDING_HINTS = {
+  pip: '相机绑定（第 1 行 = 主画面，其余为右上角小窗）',
+  grid: '相机绑定（多画面宫格同屏、等分铺满）',
+  sequence: '相机绑定（按顺序首尾相接拼接）'
+};
+
+function updateBindingsUi() {
+  const multi = editingBindings.length >= 2;
+  if (composeModeRowEl) composeModeRowEl.style.display = multi ? '' : 'none';
+  if (bindingHeaderEl) bindingHeaderEl.style.display = editingBindings.length ? '' : 'none';
+  if (bindingsTitleEl) {
+    const mode = ['pip', 'grid', 'sequence'].includes(String(editComposeModeSelectEl?.value))
+      ? String(editComposeModeSelectEl.value)
+      : 'pip';
+    bindingsTitleEl.textContent = multi ? (BINDING_HINTS[mode] || BINDING_HINTS.pip) : '相机绑定';
   }
-  const dev = videoDevices.find((v) => Number(v.id) === safeId) || null;
-  if (dev && !dev.enabled) {
-    renderChannelSelect(deviceChannelSelectEl, [], '录像设备已禁用');
-    return;
-  }
-  renderChannelSelect(deviceChannelSelectEl, [], '通道加载中...');
-  const channels = await loadChannelsForVideoDevice(safeId);
-  renderChannelSelect(deviceChannelSelectEl, channels, channels.length ? '请选择录像通道' : '未获取到通道');
 }
 
-function renderEditVideoDeviceSelect() {
-  if (!editVideoDeviceSelectEl) return;
-  const currentValue = editVideoDeviceSelectEl.value;
-  editVideoDeviceSelectEl.innerHTML = '';
-  const optNone = document.createElement('option');
-  optNone.value = '';
-  optNone.textContent = '录像设备(可选)';
-  editVideoDeviceSelectEl.appendChild(optNone);
-  videoDevices.forEach((d) => {
-    const opt = document.createElement('option');
-    opt.value = String(d.id);
-    const enabled = Boolean(d.enabled);
-    opt.textContent = enabled ? d.name : `${d.name} (已禁用)`;
-    if (!enabled) opt.disabled = true;
-    editVideoDeviceSelectEl.appendChild(opt);
+function renderBindingRows() {
+  if (!bindingRowsEl) return;
+  bindingRowsEl.innerHTML = '';
+  editingBindings.forEach((b, i) => {
+    const row = document.createElement('div');
+    row.className = 'binding-row';
+    row.dataset.index = String(i);
+
+    const select = document.createElement('select');
+    select.className = 'binding-device-select';
+    const optNone = document.createElement('option');
+    optNone.value = '';
+    optNone.textContent = '选择录像设备';
+    select.appendChild(optNone);
+    videoDevices.forEach((d) => {
+      const opt = document.createElement('option');
+      opt.value = String(d.id);
+      const enabled = Boolean(d.enabled);
+      opt.textContent = enabled ? d.name : `${d.name} (已禁用)`;
+      if (!enabled) opt.disabled = true;
+      if (String(b.video_device_id || '') === String(d.id)) opt.selected = true;
+      select.appendChild(opt);
+    });
+    select.addEventListener('change', () => {
+      editingBindings[i].video_device_id = select.value;
+      editingBindings[i].channel_id = '';
+      renderChannelFieldInto(channelWrap, i);
+    });
+
+    const channelWrap = document.createElement('span');
+    channelWrap.className = 'binding-channel-wrap';
+    channelWrap.dataset.deviceId = String(b.video_device_id || '');
+
+    const upBtn = document.createElement('button');
+    upBtn.type = 'button';
+    upBtn.className = 'mini-btn';
+    upBtn.textContent = '↑';
+    upBtn.title = '上移（靠前 = 主画面）';
+    upBtn.disabled = i === 0;
+    upBtn.addEventListener('click', () => {
+      if (i === 0) return;
+      [editingBindings[i - 1], editingBindings[i]] = [editingBindings[i], editingBindings[i - 1]];
+      renderBindingRows();
+    });
+
+    const downBtn = document.createElement('button');
+    downBtn.type = 'button';
+    downBtn.className = 'mini-btn';
+    downBtn.textContent = '↓';
+    downBtn.title = '下移';
+    downBtn.disabled = i === editingBindings.length - 1;
+    downBtn.addEventListener('click', () => {
+      if (i >= editingBindings.length - 1) return;
+      [editingBindings[i + 1], editingBindings[i]] = [editingBindings[i], editingBindings[i + 1]];
+      renderBindingRows();
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'mini-btn';
+    delBtn.textContent = '删除';
+    delBtn.addEventListener('click', () => {
+      editingBindings.splice(i, 1);
+      renderBindingRows();
+    });
+
+    row.appendChild(select);
+    row.appendChild(channelWrap);
+    row.appendChild(upBtn);
+    row.appendChild(downBtn);
+    row.appendChild(delBtn);
+    bindingRowsEl.appendChild(row);
+    renderChannelFieldInto(channelWrap, i);
   });
-  const hasValue = Array.from(editVideoDeviceSelectEl.options).some((o) => o.value === currentValue);
-  editVideoDeviceSelectEl.value = hasValue ? currentValue : '';
+  if (!editingBindings.length) {
+    const empty = document.createElement('div');
+    empty.className = 'binding-empty';
+    empty.textContent = '未配置相机绑定（该工位将不下视频）';
+    bindingRowsEl.appendChild(empty);
+  }
+  updateBindingsUi();
 }
 
-async function refreshEditChannelOptions() {
-  if (!editDeviceChannelSelectEl) return;
-  const videoDeviceId = String(editVideoDeviceSelectEl?.value || '').trim();
-  const safeId = Number(videoDeviceId);
-  if (!Number.isFinite(safeId)) {
-    renderChannelSelect(editDeviceChannelSelectEl, [], '录像通道(先选录像设备)');
-    return;
+// 把某行的通道字段渲染成下拉框（取该录像设备的通道列表）；列表拉不到时仅显示占位，不支持手填
+async function renderChannelFieldInto(container, index) {
+  if (!container || !container.isConnected) return;
+  const b = editingBindings[index];
+  if (!b) return;
+  const deviceId = String(b.video_device_id || '');
+  container.dataset.deviceId = deviceId;
+  const list = await loadChannelsForVideoDevice(b.video_device_id);
+  // 等待期间设备已切换或行已重建：放弃本次渲染
+  if (!container.isConnected || container.dataset.deviceId !== deviceId) return;
+  const channels = Array.isArray(list) ? list : [];
+
+  const select = document.createElement('select');
+  select.className = 'binding-channel-select';
+  const ph = document.createElement('option');
+  ph.value = '';
+  ph.textContent = channels.length ? '请选择通道' : '未获取到通道(检查后端)';
+  select.appendChild(ph);
+  let hasCurrent = false;
+  channels.forEach((ch) => {
+    const id = String(ch.id || '').trim();
+    if (!id) return;
+    if (id === String(b.channel_id || '')) hasCurrent = true;
+    const opt = document.createElement('option');
+    opt.value = id;
+    const name = ch.name ? ` (${String(ch.name).trim()})` : '';
+    const statusText = ch.online === true ? ' - 在线' : ch.online === false ? ' - 离线' : '';
+    opt.textContent = `${id}${name}${statusText}`;
+    if (ch.online === false) opt.disabled = true;
+    select.appendChild(opt);
+  });
+  if (!hasCurrent && b.channel_id) {
+    const opt = document.createElement('option');
+    opt.value = String(b.channel_id);
+    opt.textContent = `${b.channel_id} (当前保存值)`;
+    opt.selected = true;
+    select.appendChild(opt);
   }
-  const dev = videoDevices.find((v) => Number(v.id) === safeId) || null;
-  if (dev && !dev.enabled) {
-    renderChannelSelect(editDeviceChannelSelectEl, [], '录像设备已禁用');
-    return;
-  }
-  renderChannelSelect(editDeviceChannelSelectEl, [], '通道加载中...');
-  const channels = await loadChannelsForVideoDevice(safeId);
-  renderChannelSelect(editDeviceChannelSelectEl, channels, channels.length ? '请选择录像通道' : '未获取到通道');
+  select.value = String(b.channel_id || '');
+  select.addEventListener('change', () => {
+    editingBindings[index].channel_id = select.value;
+  });
+  container.innerHTML = '';
+  container.appendChild(select);
 }
 
 function openEditDeviceModal(device) {
@@ -545,16 +546,25 @@ function openEditDeviceModal(device) {
   if (editDeviceTypeSelectEl) editDeviceTypeSelectEl.value = String(device?.type || 'tcp').toLowerCase() === 'usb' ? 'usb' : 'tcp';
   if (editDeviceNameInputEl) editDeviceNameInputEl.value = device?.name || '';
   if (editDeviceIdentifierInputEl) editDeviceIdentifierInputEl.value = device?.identifier || '';
-  if (editVideoDeviceSelectEl) {
-    renderEditVideoDeviceSelect();
-    editVideoDeviceSelectEl.value = device?.video_device_id == null ? '' : String(device.video_device_id);
+  if (editComposeModeSelectEl) {
+    editComposeModeSelectEl.value = ['pip', 'grid', 'sequence'].includes(String(device?.compose_mode))
+      ? String(device.compose_mode)
+      : 'pip';
   }
-  if (editDeviceChannelSelectEl) {
-    editDeviceChannelSelectEl.value = device?.channel_id || '';
-    refreshEditChannelOptions().then(() => {
-      editDeviceChannelSelectEl.value = device?.channel_id || '';
-    });
+  if (editClipBeforeInputEl) editClipBeforeInputEl.value = String(device?.clip_before_seconds ?? DEFAULT_CLIP_BEFORE_SECONDS);
+  if (editClipAfterInputEl) editClipAfterInputEl.value = String(device?.clip_after_seconds ?? DEFAULT_CLIP_AFTER_SECONDS);
+  // 绑定行初始化：优先取多行绑定；没有则从旧单绑定字段转一行
+  const fromBindings = Array.isArray(device?.bindings) && device.bindings.length
+    ? device.bindings.map((b) => ({ video_device_id: b.video_device_id == null ? '' : String(b.video_device_id), channel_id: b.channel_id || '' }))
+    : [];
+  if (fromBindings.length) {
+    editingBindings = fromBindings;
+  } else if (device?.video_device_id && device?.channel_id) {
+    editingBindings = [{ video_device_id: String(device.video_device_id), channel_id: device.channel_id || '' }];
+  } else {
+    editingBindings = [];
   }
+  renderBindingRows();
   editDeviceModalEl.classList.remove('hidden');
 }
 
@@ -604,11 +614,18 @@ function renderDevices(devices) {
     row.appendChild(idCell);
 
     const videoCell = document.createElement('td');
-    videoCell.textContent = d.video_device_id ? videoDeviceNameById(d.video_device_id) : '--';
+    const bindingList = Array.isArray(d.bindings) ? d.bindings : [];
+    const deviceNames = bindingList.length
+      ? [...new Set(bindingList.map((b) => videoDeviceNameById(b.video_device_id)))].join('、')
+      : (d.video_device_id ? videoDeviceNameById(d.video_device_id) : '--');
+    videoCell.textContent = deviceNames.length > 24 ? `${deviceNames.slice(0, 24)}…` : deviceNames;
     row.appendChild(videoCell);
 
     const channelCell = document.createElement('td');
-    channelCell.textContent = d.channel_id || '--';
+    const channelText = bindingList.length
+      ? bindingList.map((b, i) => `${i === 0 && bindingList.length > 1 ? '主:' : ''}${b.channel_id || '--'}`).join('、')
+      : (d.channel_id || '--');
+    channelCell.textContent = channelText;
     row.appendChild(channelCell);
 
     const enabledCell = document.createElement('td');
@@ -649,34 +666,46 @@ function renderDevices(devices) {
     const previewBtn = document.createElement('button');
     previewBtn.className = 'mini-btn';
     previewBtn.textContent = '实时预览';
-    previewBtn.disabled = !(d.video_device_id && d.channel_id);
+    previewBtn.disabled = !(bindingList.length || (d.video_device_id && d.channel_id));
     previewBtn.addEventListener('click', async () => {
-      if (!d.video_device_id || !d.channel_id) {
-        showToast('请先绑定录像设备和通道');
+      const bindings = bindingList.length
+        ? bindingList
+        : (d.video_device_id && d.channel_id ? [{ video_device_id: d.video_device_id, channel_id: d.channel_id }] : []);
+      if (!bindings.length) {
+        showToast('请先在「编辑」里配置相机绑定');
         return;
       }
-      const dev = videoDevices.find((v) => Number(v.id) === Number(d.video_device_id)) || null;
-      if (dev && !dev.enabled) {
-        showToast('录像设备已禁用');
+      const items = [];
+      for (let i = 0; i < bindings.length; i++) {
+        const b = bindings[i];
+        const dev = videoDevices.find((v) => Number(v.id) === Number(b.video_device_id)) || null;
+        if (dev && !dev.enabled) {
+          showToast(`第${i + 1}路录像设备已禁用`);
+          continue;
+        }
+        const channels = await loadChannelsForVideoDevice(b.video_device_id);
+        const found = (channels || []).find((c) => String(c.id) === String(b.channel_id));
+        if (found?.online === false) {
+          showToast(`第${i + 1}路通道 ${b.channel_id} 离线，跳过`);
+          continue;
+        }
+        if (!found?.flv) {
+          showToast(`第${i + 1}路通道 ${b.channel_id} 未获取到实时流地址`);
+          continue;
+        }
+        const isMain = i === 0 && bindings.length > 1;
+        items.push({
+          label: isMain ? `主画面 - 通道 ${b.channel_id}` : `通道 ${b.channel_id}`,
+          channelId: b.channel_id,
+          videoDeviceId: b.video_device_id,
+          flvUrl: found.flv
+        });
+      }
+      if (!items.length) {
+        showToast('没有可播放的实时流，请检查后端与通道在线状态');
         return;
       }
-      const channels = await loadChannelsForVideoDevice(d.video_device_id);
-      const found = (channels || []).find((c) => String(c.id) === String(d.channel_id));
-      if (found?.online === false) {
-        showToast('通道离线');
-        return;
-      }
-      const flvUrl = found?.flv;
-      if (!flvUrl) {
-        showToast('未找到该通道的实时流地址，请先加载通道列表或检查后端');
-        return;
-      }
-      await openLivePreview({
-        title: `${d.name || '工作台'} - 通道 ${d.channel_id}`,
-        flvUrl,
-        channelId: d.channel_id,
-        videoDeviceId: d.video_device_id
-      });
+      await openLivePreview({ title: `${d.name || '工作台'} - 实时预览`, items });
     });
     actionCell.appendChild(previewBtn);
 
@@ -727,23 +756,20 @@ addDeviceBtnEl?.addEventListener('click', async () => {
   const type = String(deviceTypeSelectEl?.value || 'tcp').trim();
   const name = String(deviceNameInputEl?.value || '').trim() || null;
   const identifier = String(deviceIdentifierInputEl?.value || '').trim();
-  const video_device_id = String(videoDeviceSelectEl?.value || '').trim();
-  const channel_id = String(deviceChannelSelectEl?.value || '').trim();
-  
+
   if (!identifier) {
     showToast('标识(IP/COM)不能为空');
     return;
   }
-  
-  const result = await window.api.addDevice({ name, type, identifier, video_device_id, channel_id, enabled: 1 });
+
+  const result = await window.api.addDevice({ name, type, identifier, enabled: 1 });
   if (!result?.ok) {
     showToast(`添加失败: ${result?.message || 'unknown error'}`);
     return;
   }
+  showToast('已添加，请在「编辑」里配置相机绑定');
   if (deviceNameInputEl) deviceNameInputEl.value = '';
   if (deviceIdentifierInputEl) deviceIdentifierInputEl.value = '';
-  if (videoDeviceSelectEl) videoDeviceSelectEl.value = '';
-  if (deviceChannelSelectEl) renderChannelSelect(deviceChannelSelectEl, [], '录像通道(先选录像设备)');
 });
 
 // ============ 开机自启 / 每日定时重启 ============
@@ -840,10 +866,6 @@ window.api.onLogBatch?.((batch) => {
 
 window.addEventListener('DOMContentLoaded', async () => {
   videoDevices = (await window.api.listVideoDevices?.()) || [];
-  renderVideoDeviceSelect();
-  renderEditVideoDeviceSelect();
-  renderChannelSelect(deviceChannelSelectEl, [], '录像通道(先选录像设备)');
-  renderChannelSelect(editDeviceChannelSelectEl, [], '录像通道(先选录像设备)');
   loadRuntimeSettings();
   const info = await window.api.getRuntimeInfo();
   applyRuntimeInfo(info);
@@ -858,26 +880,28 @@ closeLivePreviewBtnEl?.addEventListener('click', () => {
   stopLivePreview().then(() => livePreviewModalEl?.classList.add('hidden'));
 });
 startLivePreviewBtnEl?.addEventListener('click', () => {
-  if (!liveBaseFlvUrl || liveCurrentChannel == null) {
+  if (!liveBaseItems?.length) {
     showToast('暂无可播放的实时流');
     return;
   }
-  openLivePreview({ title: livePreviewTitleEl?.textContent || '实时预览', flvUrl: liveBaseFlvUrl, channelId: liveCurrentChannel, videoDeviceId: liveCurrentVideoDeviceId });
+  openLivePreview({ title: livePreviewTitleText, items: liveBaseItems });
 });
 stopLivePreviewBtnEl?.addEventListener('click', () => {
   stopLivePreview({ preserve: true });
 });
 toggleMuteBtnEl?.addEventListener('click', () => {
-  if (!livePreviewVideoEl) return;
-  livePreviewVideoEl.muted = !livePreviewVideoEl.muted;
+  const first = liveSessions[0]?.videoEl;
+  if (!first) return;
+  const muted = !first.muted;
+  liveSessions.forEach((s) => { if (s.videoEl) s.videoEl.muted = muted; });
   updateMuteButton();
 });
 streamTypeSelectEl?.addEventListener('change', () => {
-  if (!liveBaseFlvUrl || liveCurrentChannel == null) return;
-  openLivePreview({ title: livePreviewTitleEl?.textContent || '实时预览', flvUrl: liveBaseFlvUrl, channelId: liveCurrentChannel, videoDeviceId: liveCurrentVideoDeviceId });
+  if (!liveBaseItems?.length) return;
+  openLivePreview({ title: livePreviewTitleText, items: liveBaseItems });
 });
 fullscreenBtnEl?.addEventListener('click', () => {
-  const el = livePreviewVideoEl;
+  const el = liveSessions[0]?.videoEl;
   if (!el) return;
   const fn = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen || el.msRequestFullscreen;
   if (typeof fn !== 'function') {
@@ -885,14 +909,6 @@ fullscreenBtnEl?.addEventListener('click', () => {
     return;
   }
   fn.call(el);
-});
-
-videoDeviceSelectEl?.addEventListener('change', () => {
-  refreshAddChannelOptions();
-});
-
-editVideoDeviceSelectEl?.addEventListener('change', () => {
-  refreshEditChannelOptions();
 });
 
 editDeviceModalEl?.addEventListener('click', (e) => {
@@ -906,11 +922,28 @@ saveEditDeviceBtnEl?.addEventListener('click', async () => {
   const type = String(editDeviceTypeSelectEl?.value || 'tcp').trim();
   const name = String(editDeviceNameInputEl?.value || '').trim() || null;
   const identifier = String(editDeviceIdentifierInputEl?.value || '').trim();
-  const video_device_id = String(editVideoDeviceSelectEl?.value || '').trim();
-  const channel_id = String(editDeviceChannelSelectEl?.value || '').trim();
 
   if (!identifier) {
     showToast('标识(IP/COM)不能为空');
+    return;
+  }
+
+  // 录像窗口按工位保存：0-3600 秒且总时长 > 0
+  const clipBeforeSeconds = readClipSecondsInput(editClipBeforeInputEl);
+  const clipAfterSeconds = readClipSecondsInput(editClipAfterInputEl);
+  if (clipBeforeSeconds == null || clipAfterSeconds == null || clipBeforeSeconds + clipAfterSeconds <= 0) {
+    showToast('扫码前/扫码后录制请输入 0-3600 秒，且总时长需大于 0');
+    return;
+  }
+
+  // 相机绑定行先校验再落库：绑定列表是唯一配置入口；
+  // 第一路同步写回旧单绑定字段（列表展示/预览回退兼容），清空则旧字段一并清空
+  const rows = editingBindings
+    .map((b) => ({ video_device_id: Number(b.video_device_id), channel_id: String(b.channel_id || '').trim() }))
+    .filter((b) => Number.isFinite(b.video_device_id) && b.video_device_id > 0);
+  const hasIncompleteRow = editingBindings.some((b) => !String(b.video_device_id || '').trim() || !String(b.channel_id || '').trim());
+  if (hasIncompleteRow) {
+    showToast('有相机绑定行未选择设备或未填通道ID');
     return;
   }
 
@@ -919,12 +952,27 @@ saveEditDeviceBtnEl?.addEventListener('click', async () => {
     name,
     type,
     identifier,
-    video_device_id,
-    channel_id
+    compose_mode: String(editComposeModeSelectEl?.value || 'pip'),
+    clip_before_seconds: clipBeforeSeconds,
+    clip_after_seconds: clipAfterSeconds,
+    video_device_id: rows.length ? String(rows[0].video_device_id) : '',
+    channel_id: rows.length ? rows[0].channel_id : ''
   });
   if (!result?.ok) {
     showToast(`更新失败: ${result?.message || 'unknown error'}`);
     return;
   }
+  const bindingResult = await window.api.saveDeviceBindings?.(id, rows);
+  if (bindingResult && !bindingResult.ok) {
+    showToast(`相机绑定保存失败: ${bindingResult.message || 'unknown error'}`);
+    return;
+  }
   closeEditDeviceModal();
 });
+
+addBindingRowBtnEl?.addEventListener('click', () => {
+  editingBindings.push({ video_device_id: '', channel_id: '' });
+  renderBindingRows();
+});
+
+editComposeModeSelectEl?.addEventListener('change', updateBindingsUi);

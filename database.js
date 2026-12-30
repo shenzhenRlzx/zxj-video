@@ -22,6 +22,20 @@ const RECORD_SELECT_FIELDS = `
 
 const RECORD_FROM = `FROM scan_records r LEFT JOIN scanner_devices d ON r.device_id = d.id`;
 
+// 合成方式归一化：pip=画中画 / grid=宫格 / sequence=顺序拼接，非法值回退 pip
+function normalizeComposeMode(v) {
+  const s = String(v || '').trim().toLowerCase();
+  return ['pip', 'grid', 'sequence'].includes(s) ? s : 'pip';
+}
+
+// 录像窗口秒数归一化：0-3600 整数；空/非法返回 null（回退全局）
+function normalizeClipSeconds(v) {
+  if (v == null || String(v).trim() === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0 || n > 3600) return null;
+  return Math.round(n);
+}
+
 class AppDatabase {
   constructor(app) {
     this.app = app;
@@ -102,6 +116,7 @@ class AppDatabase {
     addRecordColumn('video_backend_id', 'ALTER TABLE scan_records ADD COLUMN video_backend_id TEXT;');
     addRecordColumn('video_message', 'ALTER TABLE scan_records ADD COLUMN video_message TEXT;');
     addRecordColumn('video_updated_at', 'ALTER TABLE scan_records ADD COLUMN video_updated_at DATETIME;');
+    addRecordColumn('video_tasks_json', 'ALTER TABLE scan_records ADD COLUMN video_tasks_json TEXT;');
 
     const deviceColumns = new Set(
       this.db.prepare('PRAGMA table_info(scanner_devices)').all().map((row) => row.name)
@@ -119,6 +134,34 @@ class AppDatabase {
     if (!deviceColumns.has('video_device_id')) {
       this.db.exec('ALTER TABLE scanner_devices ADD COLUMN video_device_id INTEGER;');
     }
+    if (!deviceColumns.has('compose_mode')) {
+      this.db.exec("ALTER TABLE scanner_devices ADD COLUMN compose_mode TEXT DEFAULT 'pip';");
+    }
+    if (!deviceColumns.has('clip_before_seconds')) {
+      this.db.exec('ALTER TABLE scanner_devices ADD COLUMN clip_before_seconds INTEGER;');
+    }
+    if (!deviceColumns.has('clip_after_seconds')) {
+      this.db.exec('ALTER TABLE scanner_devices ADD COLUMN clip_after_seconds INTEGER;');
+    }
+
+    // 多相机绑定表：一个扫码工位可绑定多路相机（video_device + channel），按 sort_order 顺序合成画中画
+    this.db.exec(`CREATE TABLE IF NOT EXISTS scanner_camera_bindings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scanner_device_id INTEGER NOT NULL,
+      video_device_id INTEGER,
+      channel_id TEXT,
+      sort_order INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT (datetime('now', 'localtime')),
+      updated_at DATETIME DEFAULT (datetime('now', 'localtime'))
+    );`);
+    this.db.prepare(
+      `INSERT INTO scanner_camera_bindings (scanner_device_id, video_device_id, channel_id, sort_order)
+       SELECT d.id, d.video_device_id, d.channel_id, 0
+       FROM scanner_devices d
+       WHERE d.video_device_id IS NOT NULL
+         AND trim(coalesce(d.channel_id, '')) <> ''
+         AND NOT EXISTS (SELECT 1 FROM scanner_camera_bindings b WHERE b.scanner_device_id = d.id);`
+    ).run();
 
     // WAL 模式下由 SQLite 自动增量落盘，save() 仅为兼容旧调用保留。
   }
@@ -161,6 +204,13 @@ class AppDatabase {
     // 视频地址清洗：去控制字符与首尾空白（保留路径内部空格）
     const safePath = videoPath == null ? null : String(videoPath).replace(/[\x00-\x1F\x7F]/g, '').trim();
     this._stmt('UPDATE scan_records SET video_path = ? WHERE id = ?;').run(safePath, safeId);
+  }
+
+  setRecordVideoTasks(id, tasksJson) {
+    const safeId = Number(id);
+    if (!Number.isFinite(safeId)) return;
+    const safeJson = tasksJson == null ? null : String(tasksJson);
+    this._stmt('UPDATE scan_records SET video_tasks_json = ? WHERE id = ?;').run(safeJson, safeId);
   }
 
   setRecordVideoInfo(id, { status, backendId, videoPath, message } = {}) {
@@ -317,11 +367,78 @@ class AppDatabase {
   }
 
   listDevices() {
-    return this._stmt(
-      `SELECT id, name, type, identifier, video_device_id, channel_id, host, port, enabled, created_at, updated_at
+    const devices = this._stmt(
+      `SELECT id, name, type, identifier, video_device_id, channel_id, host, port, enabled, compose_mode, clip_before_seconds, clip_after_seconds, created_at, updated_at
        FROM scanner_devices
        ORDER BY enabled DESC, id DESC;`
     ).all();
+    const bindings = this.listAllBindings();
+    const byDevice = new Map();
+    bindings.forEach((b) => {
+      if (!byDevice.has(b.scanner_device_id)) byDevice.set(b.scanner_device_id, []);
+      byDevice.get(b.scanner_device_id).push(b);
+    });
+    devices.forEach((d) => {
+      const list = byDevice.get(d.id) || [];
+      d.bindings = list.map((b) => ({
+        id: b.id,
+        video_device_id: b.video_device_id,
+        channel_id: b.channel_id,
+        sort_order: b.sort_order
+      }));
+    });
+    return devices;
+  }
+
+  listAllBindings() {
+    return this._stmt(
+      `SELECT id, scanner_device_id, video_device_id, channel_id, sort_order
+       FROM scanner_camera_bindings
+       ORDER BY scanner_device_id ASC, sort_order ASC, id ASC;`
+    ).all();
+  }
+
+  listBindingsForDevice(deviceId) {
+    const safeId = Number(deviceId);
+    if (!Number.isFinite(safeId)) return [];
+    return this._stmt(
+      `SELECT id, scanner_device_id, video_device_id, channel_id, sort_order
+       FROM scanner_camera_bindings
+       WHERE scanner_device_id = ?
+       ORDER BY sort_order ASC, id ASC;`
+    ).all(safeId);
+  }
+
+  // 整体覆盖某工位的相机绑定；空数组 = 清空全部绑定（回退使用旧单绑定字段）
+  replaceBindingsForDevice(deviceId, bindings) {
+    const safeId = Number(deviceId);
+    if (!Number.isFinite(safeId)) return { ok: false, message: 'invalid id' };
+    const list = Array.isArray(bindings) ? bindings : [];
+    const clean = [];
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i] || {};
+      const videoDeviceId = Number(b.video_device_id);
+      const channelId = String(b.channel_id || '').trim();
+      if (!Number.isFinite(videoDeviceId)) return { ok: false, message: `第${i + 1}行未选择录像设备` };
+      if (!channelId) return { ok: false, message: `第${i + 1}行未填写通道ID` };
+      clean.push({ videoDeviceId, channelId, sortOrder: i });
+    }
+    const tx = this.db.transaction(() => {
+      this._stmt('DELETE FROM scanner_camera_bindings WHERE scanner_device_id = ?;').run(safeId);
+      const insert = this._stmt(
+        `INSERT INTO scanner_camera_bindings (scanner_device_id, video_device_id, channel_id, sort_order)
+         VALUES (?, ?, ?, ?);`
+      );
+      clean.forEach((b) => insert.run(safeId, b.videoDeviceId, b.channelId, b.sortOrder));
+    });
+    tx();
+    return { ok: true, bindings: this.listBindingsForDevice(safeId) };
+  }
+
+  deleteBindingsForDevice(deviceId) {
+    const safeId = Number(deviceId);
+    if (!Number.isFinite(safeId)) return;
+    this._stmt('DELETE FROM scanner_camera_bindings WHERE scanner_device_id = ?;').run(safeId);
   }
 
   addDevice({ name, type = 'tcp', identifier, video_device_id = null, channel_id = '', host = '', port = 0, enabled = 1 }) {
@@ -349,14 +466,13 @@ class AppDatabase {
     const safeId = Number(id);
     if (!Number.isFinite(safeId)) return null;
     return this._stmt(
-      `SELECT id, name, type, identifier, video_device_id, channel_id, host, port, enabled, created_at, updated_at
+      `SELECT id, name, type, identifier, video_device_id, channel_id, host, port, enabled, compose_mode, clip_before_seconds, clip_after_seconds, created_at, updated_at
        FROM scanner_devices
        WHERE id = ?;`
     ).get(safeId) || null;
   }
 
-  updateDevice(id, { name, type, identifier, video_device_id, channel_id, host, port, enabled }) {
-    const safeId = Number(id);
+  updateDevice(id, { name, type, identifier, video_device_id, channel_id, host, port, enabled, compose_mode, clip_before_seconds, clip_after_seconds }) {    const safeId = Number(id);
     if (!Number.isFinite(safeId)) return { ok: false, message: 'invalid id' };
 
     const existing = this.getDeviceById(safeId);
@@ -373,20 +489,24 @@ class AppDatabase {
     const nextHost = host === undefined ? existing.host : String(host || '').trim();
     const nextPort = port === undefined ? Number(existing.port) : Number(port);
     const nextEnabled = enabled === undefined ? Number(existing.enabled) : enabled ? 1 : 0;
+    const nextComposeMode = normalizeComposeMode(compose_mode === undefined ? existing.compose_mode : compose_mode);
+    const nextClipBefore = clip_before_seconds === undefined ? existing.clip_before_seconds : normalizeClipSeconds(clip_before_seconds);
+    const nextClipAfter = clip_after_seconds === undefined ? existing.clip_after_seconds : normalizeClipSeconds(clip_after_seconds);
 
     if (!nextIdentifier) return { ok: false, message: 'empty identifier' };
 
     this._stmt(
       `UPDATE scanner_devices
-       SET name = ?, type = ?, identifier = ?, video_device_id = ?, channel_id = ?, host = ?, port = ?, enabled = ?, updated_at = datetime('now', 'localtime')
+       SET name = ?, type = ?, identifier = ?, video_device_id = ?, channel_id = ?, host = ?, port = ?, enabled = ?, compose_mode = ?, clip_before_seconds = ?, clip_after_seconds = ?, updated_at = datetime('now', 'localtime')
        WHERE id = ?;`
-    ).run(nextName, nextType, nextIdentifier, hasVideoDeviceId, nextChannelId, nextHost, nextPort, nextEnabled, safeId);
+    ).run(nextName, nextType, nextIdentifier, hasVideoDeviceId, nextChannelId, nextHost, nextPort, nextEnabled, nextComposeMode, nextClipBefore, nextClipAfter, safeId);
     return { ok: true, device: this.getDeviceById(safeId) };
   }
 
   deleteDevice(id) {
     const safeId = Number(id);
     if (!Number.isFinite(safeId)) return { ok: false, message: 'invalid id' };
+    this._stmt('DELETE FROM scanner_camera_bindings WHERE scanner_device_id = ?;').run(safeId);
     this._stmt('DELETE FROM scanner_devices WHERE id = ?;').run(safeId);
     return { ok: true };
   }

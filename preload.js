@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('api', {
   listDevices: () => ipcRenderer.invoke('list-devices'),
   addDevice: (device) => ipcRenderer.invoke('add-device', device),
   updateDevice: (device) => ipcRenderer.invoke('update-device', device),
+  saveDeviceBindings: (deviceId, bindings) => ipcRenderer.invoke('save-device-bindings', { deviceId, bindings: bindings || [] }),
   deleteDevice: (id) => ipcRenderer.invoke('delete-device', { id }),
   connectDevice: (id) => ipcRenderer.invoke('connect-device', { id }),
   disconnectDevice: (id) => ipcRenderer.invoke('disconnect-device', { id }),
