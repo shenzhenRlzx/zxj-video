@@ -713,11 +713,10 @@ function startVideoStatusPolling(recordId, backendUrl, endMs, taskId) {
 
   const now = Date.now();
   const safeEndMs = Number(endMs);
-  // 后端 SDK 下载实测耗时可达 1 分钟以上；补下载历史记录时时间窗早已过去，
-  // 超时线若只给 60 秒，会出现「后端最终下载成功、软件却已判 timeout」——给足 10 分钟
+  // 后端 SDK 下载为队列化任务，扫码高峰会排队等待；超时线须长于队列消化时间，避免后端最终成功、软件却已判 timeout
   const deadlineMs = Number.isFinite(safeEndMs) && safeEndMs > now
-    ? Math.max(safeEndMs + 120_000, now + 180_000)   // 新扫码：等时间窗结束再留 2 分钟
-    : Math.max(now + 600_000, Number.isFinite(safeEndMs) ? safeEndMs + 120_000 : 0); // 补下载：10 分钟
+    ? Math.max(safeEndMs + 1_200_000, now + 180_000)   // 新扫码：时间窗结束后给 20 分钟（含队列等待）
+    : Math.max(now + 1_800_000, Number.isFinite(safeEndMs) ? safeEndMs + 1_200_000 : 0); // 补下载：30 分钟
 
   const pollOnce = () => {
     const current = videoStatusPollers.get(safeId);
@@ -1377,8 +1376,8 @@ function maybeComposeOrContinue(recordId, state, ctx, barcode) {
 function startMultiPolling(recordId, state, ctx, barcode) {
   if (videoStatusPollers.has(recordId)) return;
   const cameraCount = state.tasks.length;
-  // 后端 SDK 下载按 SDK_LOCK 串行，多路总耗时按路数放宽；合成再留 5 分钟
-  const extraMs = (cameraCount - 1) * 240_000 + 300_000;
+  // 后端下载按信号量并行、高峰排队，超时预算按路数放宽，须长于队列消化时间
+  const extraMs = (cameraCount - 1) * 480_000 + 900_000;
   const now = Date.now();
   const deadlineMs = ctx.endTimeMs > now
     ? Math.max(ctx.endTimeMs + 120_000, now + 180_000) + extraMs
