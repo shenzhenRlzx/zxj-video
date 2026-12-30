@@ -5,3 +5,5 @@ fix-err.txt
 fix-out.txt
 tmp-*.js
 .DS_Store
+
+.idea/
