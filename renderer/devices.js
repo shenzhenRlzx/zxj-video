@@ -488,7 +488,7 @@ function renderBindingRows() {
   if (!editingBindings.length) {
     const empty = document.createElement('div');
     empty.className = 'binding-empty';
-    empty.textContent = '未配置相机绑定（该工位将不下视频）';
+    empty.textContent = '未配置相机绑定';
     bindingRowsEl.appendChild(empty);
   }
   updateBindingsUi();

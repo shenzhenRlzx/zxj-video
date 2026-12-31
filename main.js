@@ -311,6 +311,8 @@ function showToast(message) {
 const pendingVideoNotify = new Set();
 let videoNotifyTimer = null;
 
+// ============ 视频状态写库与前端推送 ============
+
 function notifyRecordVideoUpdated(recordId) {
   if (!Number.isFinite(Number(recordId))) return;
   pendingVideoNotify.add(Number(recordId));
@@ -337,48 +339,17 @@ function notifyRecordVideoUpdatedNow(recordId) {
   }
 }
 
-// 统一：任何一次下载/重试提交，写状态并清空旧失败原因，立即通知。
-// status：时间窗未结束时的「等待」（等录像生成），真正提交后端后的「下载中」
-function markVideoSubmitted(recordId, taskId, status = '等待', message = null) {
-  const safeId = Number(recordId);
-  if (!Number.isFinite(safeId) || !db) return;
-  // 计数不在这里重置：轮询超时触发的自动重试用它防止无限重试；
-  // 仅用户手动重试/批量补下载的入口处重置
-  db.setRecordVideoInfo(safeId, {
-    status,
-    backendId: Number.isFinite(Number(taskId)) ? String(taskId) : null,
-    videoPath: null,
-    message
-  });
-  notifyRecordVideoUpdatedNow(safeId);
-}
-
 // 统一：任何失败都必须写明原因并立即通知，不允许静默 return
 function markVideoFailed(recordId, message) {
   const safeId = Number(recordId);
   if (!Number.isFinite(safeId) || !db) return;
-  videoRetryCounts.delete(safeId);
   db.setRecordVideoInfo(safeId, { status: '失败', backendId: null, videoPath: null, message: String(message || '未知原因') });
   notifyRecordVideoUpdatedNow(safeId);
 }
 
-// 仅在状态/信息变化时写库并通知，避免轮询风暴
-function setVideoStatusIfChanged(recordId, status, backendId, message) {
-  if (!db) return;
-  const row = db.getRecordById(recordId);
-  if (!row) return;
-  if (
-    String(row.video_status || '') === String(status || '') &&
-    String(row.video_backend_id || '') === String(backendId || '') &&
-    String(row.video_message || '') === String(message || '')
-  ) {
-    return;
-  }
-  db.setRecordVideoInfo(recordId, { status, backendId, videoPath: null, message });
-  notifyRecordVideoUpdated(recordId);
-}
-
 // 扫码内容清洗：去除控制字符、空白（含全角/零宽），防止脏条码入库及传给视频后端报错
+// ============ 扫码入口与条码处理 ============
+
 function sanitizeBarcode(raw) {
   return String(raw ?? '')
     .replace(/[\x00-\x1F\x7F\u200B-\u200D\uFEFF\s\u3000]/g, '');
@@ -484,6 +455,8 @@ function clearFlush(entry) {
   clearTimeout(entry.flushTimer);
   entry.flushTimer = null;
 }
+
+// ============ 视频后端对接、配置与时间窗 ============
 
 function getVideoBackendUrl() {
   return 'http://127.0.0.1:8222';
@@ -613,8 +586,8 @@ function normalizeBackendBarcode(raw, record) {
 }
 
 const videoStatusPollers = new Map(); // recordId -> { timer, deadlineMs }
-const videoRetryCounts = new Map(); // recordId -> count
 const videoSubmitTimers = new Map(); // recordId -> timer（等待录像时间窗结束的延迟提交）
+const multiPipelineRuns = new Map(); // recordId -> { state, ctx, barcode } 管线运行态：定时器每轮从此取最新，旧闭包自动失效
 const VIDEO_SUBMIT_BUFFER_MS = 2000; // 时间窗结束后再缓冲 2 秒提交，确保录像已落盘
 const DEFAULT_CLIP_BEFORE_SECONDS = 5;
 const DEFAULT_CLIP_AFTER_SECONDS = 55;
@@ -670,6 +643,11 @@ function getClipWindowMsForDevice(device) {
   return getClipWindowMs();
 }
 
+// ============ 任务轮询、重试与启动恢复 ============
+// 设计约定：后端任务登记册是唯一事实源（按单号 /recordStatus 对账）；
+// 本地 video_tasks_json 只是显示缓存，丢失可从后端取回。
+// 超时不判失败、查询失败不判失败；只有后端明确返回失败才自动重跑一次。
+
 function stopVideoPolling(recordId) {
   const safeId = Number(recordId);
   if (!Number.isFinite(safeId)) return;
@@ -679,131 +657,6 @@ function stopVideoPolling(recordId) {
   const submitTimer = videoSubmitTimers.get(safeId);
   if (submitTimer) clearTimeout(submitTimer);
   videoSubmitTimers.delete(safeId);
-  videoRetryCounts.delete(safeId);
-}
-
-function shouldIgnoreVideoUpdate(recordId, expectedTaskId, { ignoreTaskMismatch = false } = {}) {
-  const safeId = Number(recordId);
-  if (!Number.isFinite(safeId) || !db) return true;
-  const row = db.getRecordById(safeId);
-  if (!row) return true;
-
-  const currentPath = String(row.video_path || '').trim();
-  if (currentPath) return true;
-
-  const currentStatus = normalizeVideoStatus(row.video_status);
-  if (currentStatus === '成功') return true;
-
-  // 重试/补下载会换新 taskId 顶替旧任务，须跳过本条比对，否则请求在发出前就被拦截
-  if (expectedTaskId != null && !ignoreTaskMismatch) {
-    const expected = String(expectedTaskId).trim();
-    const currentBackendId = String(row.video_backend_id || '').trim();
-    if (currentBackendId && expected && currentBackendId !== expected) return true;
-  }
-  return false;
-}
-
-function startVideoStatusPolling(recordId, backendUrl, endMs, taskId) {
-  const safeId = Number(recordId);
-  if (!Number.isFinite(safeId)) return;
-  if (videoStatusPollers.has(safeId)) return;
-
-  const safeTaskId = Number(taskId ?? safeId);
-  if (!Number.isFinite(safeTaskId)) return;
-
-  const now = Date.now();
-  const safeEndMs = Number(endMs);
-  // 后端 SDK 下载为队列化任务，扫码高峰会排队等待；超时线须长于队列消化时间，避免后端最终成功、软件却已判 timeout
-  const deadlineMs = Number.isFinite(safeEndMs) && safeEndMs > now
-    ? Math.max(safeEndMs + 1_200_000, now + 180_000)   // 新扫码：时间窗结束后给 20 分钟（含队列等待）
-    : Math.max(now + 1_800_000, Number.isFinite(safeEndMs) ? safeEndMs + 1_200_000 : 0); // 补下载：30 分钟
-
-  const pollOnce = () => {
-    const current = videoStatusPollers.get(safeId);
-    if (!current) return;
-    if (shouldIgnoreVideoUpdate(safeId, safeTaskId)) {
-      stopVideoPolling(safeId);
-      return;
-    }
-    if (Date.now() > deadlineMs) {
-      const count = videoRetryCounts.get(safeId) || 0;
-      if (count < 1) {
-        videoRetryCounts.set(safeId, count + 1);
-        if (current.timer) clearTimeout(current.timer);
-        videoStatusPollers.delete(safeId);
-        tryVideoRetry(safeId, backendUrl);
-        return;
-      }
-      if (shouldIgnoreVideoUpdate(safeId, safeTaskId)) {
-        stopVideoPolling(safeId);
-        return;
-      }
-      db.setRecordVideoInfo(safeId, { status: '失败', backendId: String(safeTaskId), videoPath: null, message: '下载超时，自动重试后仍无结果' });
-      notifyRecordVideoUpdated(safeId);
-      stopVideoPolling(safeId);
-      return;
-    }
-    let url;
-    try {
-      url = new URL('/findByFree/status', backendUrl);
-      url.searchParams.set('id', String(safeTaskId));
-    } catch (e) {
-      videoStatusPollers.delete(safeId);
-      return;
-    }
-
-    requestVideoInfoFromBackend(url.toString(), backendUrl)
-      .then((info) => {
-        const status = info?.status || (info?.path ? '成功' : '等待');
-        // 与提交时写入的 backendId 保持一致，避免 shouldIgnoreVideoUpdate 误判导致轮询被掐断
-        const backendId = String(safeTaskId);
-        const savedPathOrUrl = info?.path ?? null;
-        if (shouldIgnoreVideoUpdate(safeId, safeTaskId)) {
-          stopVideoPolling(safeId);
-          return;
-        }
-
-        if (savedPathOrUrl) {
-          db.setRecordVideoInfo(safeId, { status: '成功', backendId, videoPath: savedPathOrUrl, message: info?.message ?? null });
-          notifyRecordVideoUpdated(safeId);
-          stopVideoPolling(safeId);
-          return;
-        }
-
-        if (status === '失败') {
-          const count = videoRetryCounts.get(safeId) || 0;
-          if (count < 1) {
-            videoRetryCounts.set(safeId, count + 1);
-            db.setRecordVideoInfo(safeId, { status: '等待', backendId, videoPath: null, message: '后端返回失败，自动重试中' });
-            notifyRecordVideoUpdated(safeId);
-            if (current.timer) clearTimeout(current.timer);
-            videoStatusPollers.delete(safeId);
-            tryVideoRetry(safeId, backendUrl);
-            return;
-          }
-          if (shouldIgnoreVideoUpdate(safeId, safeTaskId)) {
-            stopVideoPolling(safeId);
-            return;
-          }
-          db.setRecordVideoInfo(safeId, { status: '失败', backendId, videoPath: null, message: info?.message || '后端返回失败' });
-          notifyRecordVideoUpdated(safeId);
-          stopVideoPolling(safeId);
-          return;
-        }
-
-        setVideoStatusIfChanged(safeId, '等待', backendId, info?.message ?? null);
-
-        current.timer = setTimeout(pollOnce, 10000);
-      })
-      .catch(() => {
-        const entry = videoStatusPollers.get(safeId);
-        if (!entry) return;
-        entry.timer = setTimeout(pollOnce, 15000);
-      });
-  };
-
-  videoStatusPollers.set(safeId, { timer: null, deadlineMs });
-  pollOnce();
 }
 
 function parseLocalDateTime(raw) {
@@ -856,29 +709,23 @@ function restorePendingVideoTasks() {
     setTimeout(() => {
       const recordId = Number(row?.id);
       if (!Number.isFinite(recordId)) return;
-      // 多路画中画记录：重入编排统一处理（幂等续提交/续轮询），不走单路恢复分支
-      if (String(row?.video_tasks_json || '').trim() !== '') {
+      const clipDevice = row?.device_id != null ? db.getDeviceById(Number(row.device_id)) : null;
+      const bindings = clipDevice ? getDeviceCameraBindings(clipDevice) : [];
+      // 多路绑定记录一律重入多路编排（账本丢失也能从后端按单号对账取回全部状态），不走单路恢复分支
+      if (bindings.length > 1 || String(row?.video_tasks_json || '').trim() !== '') {
         stopVideoPolling(recordId);
         tryVideoRetry(recordId, backendUrl);
         return;
       }
-      const scannedAt = parseLocalDateTime(row?.scanned_at);
-      const clipDevice = row?.device_id != null ? db.getDeviceById(Number(row.device_id)) : null;
-      const clipWindow = getClipWindowMsForDevice(clipDevice);
-      const estimatedEndMs = scannedAt
-        ? (scannedAt.getTime() + clipWindow.afterMs)
-        : (Date.now() + clipWindow.durationMs);
-      const backendTaskIdRaw = Number(row?.video_backend_id);
-      const hasBackendTask = String(row?.video_backend_id || '').trim() !== '';
-      const backendTaskId = Number.isFinite(backendTaskIdRaw) ? backendTaskIdRaw : recordId;
-      if (hasBackendTask && estimatedEndMs + VIDEO_SUBMIT_BUFFER_MS <= Date.now()) {
-        // 已提交过且时间窗已过：后端正在下载，恢复轮询即可
-        startVideoStatusPolling(recordId, backendUrl, estimatedEndMs, backendTaskId);
-      } else {
-        // 从未提交（重启丢了延迟定时器）或时间窗还没到：重新走提交流程（内含延迟等待）
-        stopVideoPolling(recordId);
-        tryVideoRetry(recordId, backendUrl);
+      // 单路记录：统一走状态机，优先复用已有 taskId（幂等：登记册有终态直接取回，无则原样重提）
+      if (!clipDevice) {
+        markVideoFailed(recordId, '未绑定工作台设备');
+        return;
       }
+      stopVideoPolling(recordId);
+      const backendTaskIdRaw = Number(row?.video_backend_id);
+      const singleTaskId = Number.isFinite(backendTaskIdRaw) && backendTaskIdRaw > 0 ? backendTaskIdRaw : recordId;
+      downloadVideo(clipDevice, row, { backendUrl, taskId: singleTaskId, isRetry: true, force: true });
     }, idx * 120);
   });
 }
@@ -897,7 +744,6 @@ function resubmitPreviouslySkippedRecords() {
       setTimeout(() => {
         try {
           stopVideoPolling(Number(r.id));
-          videoRetryCounts.delete(Number(r.id));
           tryVideoRetry(Number(r.id), backendUrl);
         } catch (e) {
           console.error(`[VideoRetry] 自动补提交单条失败(id=${r.id}): ${e?.message || e}`);
@@ -911,6 +757,10 @@ function resubmitPreviouslySkippedRecords() {
 
 function requestVideoInfoFromBackend(urlString, backendUrl) {
   return httpGetJson(urlString).then((obj) => {
+    // /recordStatus 按单号对账的响应（{expressNo, tasks:[...]}）原样透传，由状态机自行解析
+    if (obj && Array.isArray(obj.tasks)) {
+      return obj;
+    }
     // 兼容多种常见的 Java 后端返回格式 (直接返回对象, 或者包在 data 字段里)
     let p = obj?.filePath || obj?.path || obj?.file;
     let u = obj?.url || obj?.downloadUrl;
@@ -943,6 +793,8 @@ function requestVideoInfoFromBackend(urlString, backendUrl) {
 }
 
 // 触发海康录像下载
+// ============ 单路录像下载 ============
+
 function downloadVideo(scannerDevice, record, { backendUrl, taskId, isRetry, force } = {}) {
   const barcode = String(record?.barcode || '');
   const recordIdRaw = record?.id;
@@ -998,151 +850,74 @@ function downloadVideo(scannerDevice, record, { backendUrl, taskId, isRetry, for
   const clipWindow = getClipWindowMsForDevice(scannerDevice);
   const startTime = new Date(baseTime.getTime() - clipWindow.beforeMs);
   const endTime = new Date(baseTime.getTime() + clipWindow.afterMs);
-
   const formatTime = (d) => {
     const p = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
   };
-
-  let extra = null;
-  try {
-    extra = videoDevice.extra_json ? JSON.parse(String(videoDevice.extra_json)) : null;
-  } catch (e) {
-    extra = null;
-  }
-
-  let sdkPort = null;
-  let rtspPort = null;
-  let streamType = null;
-  if (extra && Object.prototype.hasOwnProperty.call(extra, 'sdkPort')) {
-    const p = extra.sdkPort;
-    const n = Number(p);
-    sdkPort = Number.isFinite(n) ? n : p;
-  }
-  if (extra && Object.prototype.hasOwnProperty.call(extra, 'rtspPort')) {
-    const p = extra.rtspPort;
-    const n = Number(p);
-    rtspPort = Number.isFinite(n) ? n : p;
-  } else {
-    rtspPort = 554;
-  }
-  if (extra && Object.prototype.hasOwnProperty.call(extra, 'streamType')) {
-    const n = Number(extra.streamType);
-    streamType = Number.isFinite(n) ? n : extra.streamType;
-  } else {
-    streamType = 1;
-  }
-  if (sdkPort == null || sdkPort === '') {
-    sdkPort = 8000;
-  }
-
-  const payload = {
-    expressNo: backendBarcode,
-    status: '已扫描',
-    channelId,
-    startTime: formatTime(startTime),
-    endTime: formatTime(endTime),
-    videoDevice: {
-      id: videoDevice.id,
-      name: videoDevice.name,
-      baseUrl: videoDevice.base_url,
-      username: videoDevice.username
-    },
-    extra
-  };
-
   console.log(`[VideoDownload] 触发录像下载: 条码=${barcode} 通道=${channelId} 录像设备=${videoDevice?.name || videoDeviceId} 时间窗=${formatTime(startTime)} ~ ${formatTime(endTime)}`);
-  if (process.env.ZXJ_DEBUG === '1') {
-    console.log(JSON.stringify(payload, null, 2));
+  if (!Number.isFinite(recordId)) {
+    console.log(`[VideoDownload] 记录ID缺失，跳过统一管线。条码: ${barcode}`);
+    return;
   }
 
+  // 统一状态机：单路 = 1 个素材任务（tag=final，落日期目录按成品保留期），无合成。
+  // 提交/重提/对账全部走 reconcileMultiPipeline，规则与多路一致（R1~R6）。
   try {
     const finalBackendUrl = backendUrl || getVideoBackendUrl();
-    const url = new URL('/findByFree', finalBackendUrl);
     const chosenTaskId = Number(taskId ?? recordId);
-    if (Number.isFinite(recordId) && Number.isFinite(chosenTaskId)) {
-      url.searchParams.set('id', String(chosenTaskId));
+    const ctx = {
+      backendUrl: finalBackendUrl,
+      backendBarcode,
+      recordId,
+      composeMode: null,
+      startTimeMs: startTime.getTime(),
+      endTimeMs: endTime.getTime()
+    };
+    const state = {
+      compose: null,
+      tasks: [{
+        index: 0,
+        videoDeviceId,
+        channelId,
+        taskId: chosenTaskId,
+        tag: 'final',
+        status: '等待',
+        path: null,
+        message: null,
+        autoRetried: false,
+        submitAt: 0
+      }]
+    };
+    updateMultiRecordStatus(recordId, state);
+
+    // 注册轮询器（超时预算仅用于积压提示，不判失败）
+    if (!videoStatusPollers.has(recordId)) {
+      const endMs = endTime.getTime();
+      const deadlineMs = endMs > Date.now()
+        ? Math.max(endMs + 120_000, Date.now() + 180_000)
+        : Math.max(Date.now() + 1_800_000, endMs + 120_000);
+      videoStatusPollers.set(recordId, { timer: null, deadlineMs });
     }
-    url.searchParams.set('c', channelId);
-    url.searchParams.set('expressNo', backendBarcode);
-    url.searchParams.set('s', String(startTime.getTime()));
-    url.searchParams.set('e', String(endTime.getTime()));
-    url.searchParams.set('ip', String(videoDevice.base_url || ''));
-    url.searchParams.set('port', String(sdkPort || ''));
-    url.searchParams.set('username', String(videoDevice.username || ''));
-    url.searchParams.set('password', String(videoDevice.password || ''));
-    url.searchParams.set('rtspPort', String(rtspPort || ''));
-    url.searchParams.set('streamType', String(streamType || ''));
-    // 单路视频直接落日期目录下（清理任务按成品保留期处理）
-    url.searchParams.set('tag', 'final');
 
-    const doSubmit = () => {
-      if (Number.isFinite(recordId)) videoSubmitTimers.delete(recordId);
-      if (record?.deleted) return; // 等待期间被删除，不再提交
-      // 诊断用：打印完整请求 URL（密码脱敏），可复制到浏览器直接访问验证后端响应
-      console.log(`[VideoDownload] 请求URL: ${url.toString().replace(/password=[^&]*/, 'password=***')}`);
-      const taskIdStr = Number.isFinite(chosenTaskId) ? String(chosenTaskId) : null;
-      // 时间窗已结束才到这里：此时提交才是真正「下载中」，记录离开「视频等待中」的语义清晰
-      if (Number.isFinite(recordId)) {
-        if (shouldIgnoreVideoUpdate(recordId, taskIdStr, { ignoreTaskMismatch: force })) return; // 期间已被新任务覆盖或已成功
-        markVideoSubmitted(recordId, chosenTaskId, '等待');
-      }
-      requestVideoInfoFromBackend(url.toString(), finalBackendUrl)
-      .then((info) => {
-        const status = info?.status || (info?.path ? '成功' : '等待');
-        // 全程使用自己生成的 taskId：避免后端返回不同 id 时 shouldIgnoreVideoUpdate 误判、轮询被掐断
-        const taskIdStr = Number.isFinite(chosenTaskId) ? String(chosenTaskId) : null;
-        const savedPathOrUrl = info?.path ?? null;
-
-        if (savedPathOrUrl) console.log(`[VideoDownload] 后端已生成: ${savedPathOrUrl}`);
-        if (Number.isFinite(recordId)) {
-          if (shouldIgnoreVideoUpdate(recordId, taskIdStr)) return;
-          if (savedPathOrUrl) {
-            db.setRecordVideoInfo(recordId, { status: '成功', backendId: taskIdStr, videoPath: savedPathOrUrl, message: info?.message ?? null });
-            notifyRecordVideoUpdatedNow(recordId);
-          } else {
-            // 后端已接收任务：保持「下载中」交给轮询确认，不立刻打回「失败」，
-            // 最终失败由轮询写明原因（timeout / 后端失败），避免「点重试又秒回失败」
-            db.setRecordVideoInfo(recordId, {
-              status: '等待',
-              backendId: taskIdStr,
-              videoPath: null,
-              message: status === '失败' ? `后端返回失败，轮询确认中: ${info?.message || '无原因'}` : (info?.message ?? null)
-            });
-            notifyRecordVideoUpdatedNow(recordId);
-          }
-        }
-
-        if (savedPathOrUrl) {
-          showToast(`录像下载完成: ${barcode}`);
-        } else {
-          showToast(isRetry ? `录像补偿已提交: ${barcode}` : `录像下载任务已提交: ${barcode}`);
-          if (Number.isFinite(recordId)) startVideoStatusPolling(recordId, finalBackendUrl, endTime.getTime(), chosenTaskId);
-        }
-      })
-      .catch((err) => {
-        console.log(`[VideoDownload] 下载失败: ${err.message || err}`);
-        const taskIdStr = Number.isFinite(chosenTaskId) ? String(chosenTaskId) : null;
-        // 旧任务的异常回调不得覆盖新任务状态
-        if (Number.isFinite(recordId) && !shouldIgnoreVideoUpdate(recordId, taskIdStr)) {
-          markVideoFailed(recordId, `后端请求失败: ${err?.message || String(err)}`);
-        }
-        showToast(`录像下载失败: ${barcode}`);
-      });
+    const startPipeline = () => {
+      videoSubmitTimers.delete(recordId);
+      if (record?.deleted) return;
+      if (!multiWritable(recordId)) return;
+      multiPipelineRuns.set(recordId, { state, ctx, barcode });
+      reconcileMultiPipeline(recordId);
     };
 
-    // 时间窗还没走完（扫码后未来 N 秒的录像尚不存在）：先显示「等待」，到点再提交后端
+    // 时间窗还没走完（扫码后未来 N 秒的录像尚不存在）：先显示「等待」，到点再启动状态机
     const submitDelayMs = endTime.getTime() + VIDEO_SUBMIT_BUFFER_MS - Date.now();
-    if (Number.isFinite(recordId) && submitDelayMs > 0) {
+    if (submitDelayMs > 0) {
       const waitSec = Math.ceil(submitDelayMs / 1000);
-      // 还没提交过后端：backendId 必须留空，重启恢复时据此判断需要重新提交而不是只恢复轮询
       db.setRecordVideoInfo(recordId, { status: '等待', backendId: null, videoPath: null, message: `等待录像生成(约${waitSec}秒)` });
       notifyRecordVideoUpdatedNow(recordId);
       console.log(`[VideoDownload] 时间窗未结束，${waitSec}秒后提交后端。条码: ${barcode}`);
-      videoSubmitTimers.set(recordId, setTimeout(doSubmit, submitDelayMs));
+      videoSubmitTimers.set(recordId, setTimeout(startPipeline, submitDelayMs));
       return;
     }
-    doSubmit();
+    startPipeline();
   } catch (e) {
     console.log(`[VideoDownload] 调用下载出错: ${e.message || e}`);
     markVideoFailed(recordId, `下载调用异常: ${e?.message || String(e)}`);
@@ -1151,10 +926,12 @@ function downloadVideo(scannerDevice, record, { backendUrl, taskId, isRetry, for
 
 const { cleanIp } = require('./utils');
 
-// ============ 多相机画中画下载编排 ============
-// 多路绑定的工位：扫码后按绑定顺序提交 N 路 /findByFree 下载，全部成功后提交后端 /compose 画中画合成。
-// taskId 约定：相机路 = MULTI_TASK_BASE + recordId*100 + 序号（稳定，重提交幂等）；
-// 失败重跑时才换 generateTaskId() 新 id（后端同名任务已终态时直接返回旧结果，不会重跑）。
+// ============ 多相机多路下载与合成编排 ============
+// 多路绑定的工位：扫码后按绑定顺序提交 N 路 /findByFree 素材下载，全部成功后提交 /compose 合成。
+// taskId 约定：相机路 = MULTI_TASK_BASE + recordId*100 + 序号（幂等键：重复提交同 id 后端直接返回已有结果）；
+// 失败重跑时才换 generateTaskId() 新 id；合成输出名 = 单号_记录Id（同单号多记录互不覆盖）。
+// 轮询按单号 /recordStatus 对账（后端登记册是唯一事实源），本地 video_tasks_json 仅作显示缓存；
+// 合成方式与扫码前后秒数取工位级配置（compose_mode / clip_before_seconds / clip_after_seconds）。
 const MULTI_TASK_BASE = 1000000;
 const MULTI_COMPOSE_OFFSET = 90;
 
@@ -1214,10 +991,15 @@ function updateMultiRecordStatus(recordId, state) {
   const tasks = state.tasks;
   const done = tasks.filter((t) => t.status === '成功').length;
   let message;
+  const single = tasks.length === 1;
   if (state.compose) {
     if (state.compose.status === '成功') message = '合成完成';
     else if (state.compose.status === '失败') message = `多路合成失败: ${state.compose.message || '未知原因'}`;
     else message = `多路合成中(素材 ${done}/${tasks.length})`;
+  } else if (single) {
+    message = '录像下载中';
+    const failedTask = tasks.find((t) => t.status === '失败');
+    if (failedTask) message += `，失败: ${failedTask.message || '未知原因'}`;
   } else {
     message = `多路录像下载中(${done}/${tasks.length})`;
     const failedTask = tasks.find((t) => t.status === '失败');
@@ -1237,19 +1019,22 @@ function stopMultiPipeline(recordId) {
   const submitTimer = videoSubmitTimers.get(recordId);
   if (submitTimer) clearTimeout(submitTimer);
   videoSubmitTimers.delete(recordId);
+  multiPipelineRuns.delete(recordId);
 }
 
 function finishMultiSuccess(recordId, state, barcode) {
   if (!multiWritable(recordId)) return;
+  // 单路（1 个任务、无合成）与多路（合成成品）的终态来源不同
+  const single = state.tasks.length === 1 && !state.compose;
   db.setRecordVideoInfo(recordId, {
     status: '成功',
-    backendId: String(state.compose?.taskId || ''),
-    videoPath: state.compose?.path || null,
+    backendId: single ? String(state.tasks[0].taskId || '') : String(state.compose?.taskId || ''),
+    videoPath: single ? state.tasks[0].path : (state.compose?.path || null),
     message: null
   });
   stopMultiPipeline(recordId);
   notifyRecordVideoUpdatedNow(recordId);
-  showToast(`录像合成完成: ${barcode}`);
+  showToast(single ? `录像下载完成: ${barcode}` : `录像合成完成: ${barcode}`);
 }
 
 function failMulti(recordId, message) {
@@ -1301,25 +1086,62 @@ function buildCameraTaskUrl(task, times, finalBackendUrl) {
   url.searchParams.set('password', String(videoDevice?.password || ''));
   url.searchParams.set('rtspPort', String(rtspPort || ''));
   url.searchParams.set('streamType', String(streamType || ''));
-  // 多路素材，落 material 目录（清理任务按素材保留期处理）
-  url.searchParams.set('tag', 'material');
+  // 素材落 material 目录（清理按素材保留期）；单路成品任务带 tag=final（落日期目录，按成品保留期）
+  url.searchParams.set('tag', task.tag || 'material');
   return url;
 }
 
-function submitComposeTask(recordId, state, ctx, barcode) {
-  if (!multiWritable(recordId)) return;
-  if (!state.compose || state.compose.status === '失败') {
-    state.compose = {
-      taskId: state.compose?.status === '失败' ? generateTaskId() : multiCameraIds(recordId).compose,
-      status: '等待',
-      path: null,
-      message: null,
-      autoRetried: false
-    };
-    saveVideoTasks(recordId, state);
-  }
-  updateMultiRecordStatus(recordId, state);
+// ---- 多路管线公共部件（只提交/套用结果，不做决策——决策全部集中在状态机） ----
 
+// 按单号取回该记录全部任务的远端状态（唯一事实源）
+function fetchRecordStatus(ctx) {
+  const url = new URL('/recordStatus', ctx.backendUrl);
+  url.searchParams.set('expressNo', ctx.backendBarcode);
+  return requestVideoInfoFromBackend(url.toString(), ctx.backendUrl);
+}
+
+// 远端任务状态套用到本地任务对象（素材/合成结构一致：status/path/message）
+function applyRemoteTask(local, remote) {
+  if (!remote) return;
+  if (remote.filePath) {
+    local.status = '成功';
+    local.path = remote.filePath;
+    local.message = null;
+  } else if (remote.status === '失败') {
+    // 刚重跑的任务还没在后端注册（task not found）时保持等待，等下一轮
+    if (remote.message && /task not found/i.test(String(remote.message))) {
+      local.status = '等待';
+    } else {
+      local.status = '失败';
+      local.message = remote.message || '后端返回失败';
+    }
+  } else {
+    local.status = '等待';
+    local.message = remote.message ?? local.message;
+  }
+}
+
+// 提交/重提单路素材任务（同 taskId 幂等，后端已有结果直接返回不重做）
+function submitMaterialTask(t, ctx) {
+  const url = buildCameraTaskUrl(t, ctx, ctx.backendUrl);
+  console.log(`[VideoDownload] 提交素材 第${t.index + 1}路 通道=${t.channelId} taskId=${t.taskId}`);
+  return requestVideoInfoFromBackend(url.toString(), ctx.backendUrl)
+    .then((info) => {
+      if (info?.path) {
+        t.status = '成功';
+        t.path = info.path;
+        t.message = null;
+      } else if (info?.status === '失败') {
+        t.status = '失败';
+        t.message = info.message || '后端返回失败';
+      }
+      // 等待/请求失败：保持等待，由状态机按「登记册无此任务」规则决定是否重提
+    })
+    .catch(() => {}); // 请求失败 ≠ 任务失败：submitAt 未变，超过间隔后自动重提
+}
+
+// 提交/重提合成任务（同 taskId 幂等）
+function submitComposeRequest(recordId, state, ctx, barcode) {
   const files = state.tasks.map((t) => t.path).join(',');
   const url = new URL('/compose', ctx.backendUrl);
   url.searchParams.set('id', String(state.compose.taskId));
@@ -1331,9 +1153,8 @@ function submitComposeTask(recordId, state, ctx, barcode) {
     url.searchParams.set('mode', composeMode);
   }
   console.log(`[VideoCompose] 提交合成: 条码=${barcode} id=${state.compose.taskId} 路数=${state.tasks.length} 方式=${composeMode || 'pip'}`);
-  requestVideoInfoFromBackend(url.toString(), ctx.backendUrl)
+  return requestVideoInfoFromBackend(url.toString(), ctx.backendUrl)
     .then((info) => {
-      if (!multiWritable(recordId)) return;
       if (info?.path) {
         state.compose.status = '成功';
         state.compose.path = info.path;
@@ -1342,168 +1163,173 @@ function submitComposeTask(recordId, state, ctx, barcode) {
         state.compose.status = '失败';
         state.compose.message = info.message || '后端返回失败';
       }
-      saveVideoTasks(recordId, state);
-      if (state.compose.status === '成功') finishMultiSuccess(recordId, state, barcode);
-      else updateMultiRecordStatus(recordId, state);
+      // 等待/请求失败：保持等待，由状态机决定是否重提
     })
-    .catch((err) => {
+    .catch(() => {});
+}
+
+// 多路管线状态机（唯一决策点）：拉取 → 对账 → 决策 → 执行 → 终态 → 3 秒后下一轮。
+// 单路与多路共用：单路 = 1 个素材任务（tag=final）+ 无合成的特例（R4/R5 跳过）。
+// 运行态存 multiPipelineRuns（按 recordId 取最新），定时器旧闭包自动失效，重试/删除不会双跑。
+// 全部规则集中在此，别处不得重复实现：
+//   R1 远端有产物 → 本地成功（本地已成功的记录不动）；
+//   R2 远端明确失败 → 未重跑过换新 taskId 重跑一次，再失败即终态；
+//   R3 等待中且登记册无此任务且距上次提交 ≥60 秒 → 原样重提（幂等；首次提交也走这里）；
+//   R4 全部素材成功且为多路 → 确保合成已提交（创建/重跑/重提）；
+//   R5 合成成功（或单路素材成功）→ 记录终态成功；
+//   R6 查询/提交请求失败不改状态，等下一轮（后端临时不可用永不产生失败终态）。
+const MULTI_RESUBMIT_MIN_INTERVAL_MS = 60_000;
+const RECONCILE_INTERVAL_MS = 3_000;
+
+function reconcileMultiPipeline(recordId) {
+  const entry = videoStatusPollers.get(recordId);
+  if (!entry) return;
+  const run = multiPipelineRuns.get(recordId);
+  if (!run) {
+    stopMultiPipeline(recordId);
+    return;
+  }
+  const { state, ctx, barcode } = run;
+  if (!multiWritable(recordId)) {
+    stopMultiPipeline(recordId);
+    return;
+  }
+  if (Date.now() > entry.deadlineMs && !entry.deadlineWarned) {
+    entry.deadlineWarned = true;
+    console.warn(`[VideoDownload] 视频任务(${state.tasks.length}路) 超过预算时间仍未完成，继续等待后端结果`);
+  }
+
+  let remoteById = new Map();
+  fetchRecordStatus(ctx)
+    .then((rec) => {
       if (!multiWritable(recordId)) return;
-      state.compose.status = '失败';
-      state.compose.message = `后端请求失败: ${err?.message || String(err)}`;
-      saveVideoTasks(recordId, state);
-      updateMultiRecordStatus(recordId, state);
-    });
-}
+      const remoteTasks = Array.isArray(rec?.tasks) ? rec.tasks : [];
+      remoteById = new Map(remoteTasks.map((t) => [Number(t.id), t]));
 
-// 全部素材就绪则提交合成；有失败交给轮询统一处理重试/终态
-function maybeComposeOrContinue(recordId, state, ctx, barcode) {
-  const failed = state.tasks.find((t) => t.status === '失败');
-  if (failed) {
-    updateMultiRecordStatus(recordId, state);
-    return;
-  }
-  if (state.tasks.every((t) => t.status === '成功')) {
-    if (state.compose?.status === '成功' && state.compose.path) {
-      finishMultiSuccess(recordId, state, barcode);
-      return;
-    }
-    submitComposeTask(recordId, state, ctx, barcode);
-    return;
-  }
-  updateMultiRecordStatus(recordId, state);
-}
+      // 对账：素材
+      state.tasks.forEach((t) => {
+        if (t.status !== '成功') applyRemoteTask(t, remoteById.get(Number(t.taskId)));
+      });
 
-function startMultiPolling(recordId, state, ctx, barcode) {
-  if (videoStatusPollers.has(recordId)) return;
-  const cameraCount = state.tasks.length;
-  // 后端下载按信号量并行、高峰排队，超时预算按路数放宽，须长于队列消化时间
-  const extraMs = (cameraCount - 1) * 480_000 + 900_000;
-  const now = Date.now();
-  const deadlineMs = ctx.endTimeMs > now
-    ? Math.max(ctx.endTimeMs + 120_000, now + 180_000) + extraMs
-    : Math.max(now + 600_000, ctx.endTimeMs + 120_000) + extraMs;
-
-  const refreshTask = (t) => {
-    const url = new URL('/findByFree/status', ctx.backendUrl);
-    url.searchParams.set('id', String(t.taskId));
-    return requestVideoInfoFromBackend(url.toString(), ctx.backendUrl)
-      .then((info) => {
-        if (!multiWritable(recordId)) return;
-        if (info?.path) {
-          t.status = '成功';
-          t.path = info.path;
-          t.message = null;
-        } else if (info?.status === '失败') {
-          // 刚重跑的任务还没在后端注册（task not found）时保持等待，等下一轮
-          if (info.message && /task not found/i.test(String(info.message))) {
-            t.status = '等待';
-          } else {
-            t.status = '失败';
-            t.message = info.message || '后端返回失败';
+      // 对账：合成（仅多路；本地无记录时按「单号_记录Id」从后端认领，有记录则同步）
+      if (state.tasks.length > 1) {
+        if (!state.compose) {
+          const composeSuffix = `_${recordId}`;
+          const remoteCompose = remoteTasks.find((t) => t.type === 'compose'
+            && String(t.expressNo || '').endsWith(composeSuffix)
+            && (t.status === '成功' || t.status === '等待'));
+          if (remoteCompose) {
+            state.compose = {
+              taskId: Number(remoteCompose.id),
+              status: remoteCompose.status || '等待',
+              path: remoteCompose.filePath || null,
+              message: null,
+              autoRetried: false,
+              submitAt: Date.now()
+            };
+            console.log(`[VideoCompose] 从后端认领合成任务: recordId=${recordId} taskId=${state.compose.taskId} status=${state.compose.status}`);
           }
-        } else {
-          t.status = '等待';
-          t.message = info?.message ?? t.message;
+        } else if (state.compose.status !== '失败') {
+          applyRemoteTask(state.compose, remoteById.get(Number(state.compose.taskId)));
         }
-      })
-      .catch((err) => {
-        if (!multiWritable(recordId)) return;
-        t.status = '失败';
-        t.message = `状态查询失败: ${err?.message || String(err)}`;
-      });
-  };
-
-  const pollOnce = () => {
-    const entry = videoStatusPollers.get(recordId);
-    if (!entry) return;
-    if (!multiWritable(recordId)) {
-      stopMultiPipeline(recordId);
-      return;
-    }
-    if (Date.now() > entry.deadlineMs) {
-      failMulti(recordId, `多路录像/合成超时(${cameraCount}路)，自动重试后仍无结果`);
-      return;
-    }
-
-    // 失败路自动重跑一次：换新 taskId 绕开后端终态缓存
-    const resubmitList = [];
-    state.tasks.forEach((t) => {
-      if (t.status === '失败' && !t.autoRetried) {
-        t.autoRetried = true;
-        t.taskId = generateTaskId();
-        t.status = '等待';
-        t.message = null;
-        resubmitList.push(t);
       }
+    })
+    .catch(() => {}) // R6：查询失败跳过对账，本轮只等待，绝不因查询失败把任务判死
+    .then(() => {
+      if (!multiWritable(recordId)) {
+        stopMultiPipeline(recordId);
+        return;
+      }
+      const now = Date.now();
+      const materialSubmits = [];
+
+      // 决策：素材（R2 失败重跑一次 / R3 未登记原样重提）
+      state.tasks.forEach((t) => {
+        if (t.status === '失败') {
+          if (!t.autoRetried) {
+            t.autoRetried = true;
+            t.taskId = generateTaskId();
+            t.status = '等待';
+            t.message = null;
+            t.submitAt = now;
+            materialSubmits.push(t);
+          }
+          return;
+        }
+        if (t.status === '等待'
+            && !remoteById.has(Number(t.taskId))
+            && (!t.submitAt || now - t.submitAt > MULTI_RESUBMIT_MIN_INTERVAL_MS)) {
+          t.submitAt = now;
+          materialSubmits.push(t);
+        }
+      });
+
+      // 决策：合成（R4 仅多路：全部素材成功才推进；R2/R3 规则同素材）
+      let composeSubmitNow = false;
+      if (state.tasks.length > 1 && state.tasks.every((t) => t.status === '成功')) {
+        if (!state.compose) {
+          state.compose = {
+            taskId: multiCameraIds(recordId).compose,
+            status: '等待',
+            path: null,
+            message: null,
+            autoRetried: false,
+            submitAt: now
+          };
+          composeSubmitNow = true;
+        } else if (state.compose.status === '失败' && !state.compose.autoRetried) {
+          state.compose.autoRetried = true;
+          state.compose.taskId = generateTaskId();
+          state.compose.status = '等待';
+          state.compose.message = null;
+          state.compose.submitAt = now;
+          composeSubmitNow = true;
+        } else if (state.compose.status === '等待'
+            && !remoteById.has(Number(state.compose.taskId))
+            && (!state.compose.submitAt || now - state.compose.submitAt > MULTI_RESUBMIT_MIN_INTERVAL_MS)) {
+          state.compose.submitAt = now;
+          composeSubmitNow = true;
+        }
+      }
+
+      saveVideoTasks(recordId, state);
+      materialSubmits.forEach((t) => submitMaterialTask(t, ctx));
+      if (composeSubmitNow) submitComposeRequest(recordId, state, ctx, barcode);
+
+      // 终态判定（R2 / R5）
+      const deadTask = state.tasks.find((t) => t.status === '失败' && t.autoRetried);
+      if (deadTask) {
+        const failMsg = state.tasks.length === 1
+          ? `录像下载失败: ${deadTask.message || '未知原因'}`
+          : `第${deadTask.index + 1}路下载失败: ${deadTask.message || '未知原因'}`;
+        failMulti(recordId, failMsg);
+        return;
+      }
+      if (state.compose?.status === '失败' && state.compose.autoRetried) {
+        failMulti(recordId, `多路合成失败: ${state.compose.message || '未知原因'}`);
+        return;
+      }
+      // R5：多路合成成功，或单路素材成功
+      if ((state.tasks.length > 1 && state.compose?.status === '成功' && state.compose.path)
+          || (state.tasks.length === 1 && state.tasks[0].status === '成功' && state.tasks[0].path)) {
+        finishMultiSuccess(recordId, state, barcode);
+        return;
+      }
+      updateMultiRecordStatus(recordId, state);
+
+      const next = videoStatusPollers.get(recordId);
+      if (next) next.timer = setTimeout(() => reconcileMultiPipeline(recordId), RECONCILE_INTERVAL_MS);
     });
-    if (resubmitList.length) {
-      saveVideoTasks(recordId, state);
-      resubmitList.forEach((t) => {
-        const url = buildCameraTaskUrl(t, ctx, ctx.backendUrl);
-        console.log(`[VideoDownload] 多路自动重跑 第${t.index + 1}路 taskId=${t.taskId}`);
-        requestVideoInfoFromBackend(url.toString(), ctx.backendUrl).catch(() => {});
-      });
-    }
-    // 合成失败自动重跑一次
-    if (state.compose?.status === '失败' && !state.compose.autoRetried) {
-      state.compose.autoRetried = true;
-      saveVideoTasks(recordId, state);
-      submitComposeTask(recordId, state, ctx, barcode);
-    }
-
-    const pendingChecks = state.tasks
-      .filter((t) => t.status !== '成功' && t.status !== '失败')
-      .map((t) => refreshTask(t));
-    const composeCheck = state.compose && state.compose.status !== '成功' && state.compose.status !== '失败'
-      ? (() => {
-          const url = new URL('/findByFree/status', ctx.backendUrl);
-          url.searchParams.set('id', String(state.compose.taskId));
-          return requestVideoInfoFromBackend(url.toString(), ctx.backendUrl)
-            .then((info) => {
-              if (!multiWritable(recordId)) return;
-              if (info?.path) {
-                state.compose.status = '成功';
-                state.compose.path = info.path;
-              } else if (info?.status === '失败') {
-                state.compose.status = '失败';
-                state.compose.message = info.message || '后端返回失败';
-              }
-            })
-            .catch(() => {});
-        })()
-      : null;
-
-    Promise.allSettled(pendingChecks.concat(composeCheck ? [composeCheck] : []))
-      .then(() => {
-        if (!multiWritable(recordId)) return;
-        saveVideoTasks(recordId, state);
-        const permanentFailed = state.tasks.find((t) => t.status === '失败' && t.autoRetried);
-        const composeFailed = state.compose?.status === '失败' && state.compose.autoRetried;
-        if (permanentFailed) {
-          failMulti(recordId, `第${permanentFailed.index + 1}路下载失败: ${permanentFailed.message || '未知原因'}`);
-          return;
-        }
-        if (composeFailed) {
-          failMulti(recordId, `多路合成失败: ${state.compose.message || '未知原因'}`);
-          return;
-        }
-        if (state.tasks.every((t) => t.status === '成功') && !(state.compose?.status === '失败')) {
-          maybeComposeOrContinue(recordId, state, ctx, barcode);
-        } else {
-          updateMultiRecordStatus(recordId, state);
-        }
-        const next = videoStatusPollers.get(recordId);
-        if (next) next.timer = setTimeout(pollOnce, 10000);
-      });
-  };
-
-  videoStatusPollers.set(recordId, { timer: null, deadlineMs });
-  pollOnce();
 }
 
 function startMultiCameraDownload(scannerDevice, record, bindings, { backendUrl, isRetry, force } = {}) {
   const recordId = Number(record?.id);
   if (!Number.isFinite(recordId)) return;
+  // 同一记录只允许一条多路任务在途：轮询中或等待提交时不重复提交，防止重复下载/合成
+  if (!isRetry && !force && (videoStatusPollers.has(recordId) || videoSubmitTimers.has(recordId))) {
+    console.log(`[VideoDownload] 多路任务进行中，跳过重复提交: recordId=${recordId}`);
+    return;
+  }
   const barcode = String(record?.barcode || '');
   const backendBarcode = normalizeBackendBarcode(barcode, record).value;
   const finalBackendUrl = backendUrl || getVideoBackendUrl();
@@ -1540,7 +1366,8 @@ function startMultiCameraDownload(scannerDevice, record, bindings, { backendUrl,
         status: reused?.status || '等待',
         path: reused?.path || null,
         message: reused?.message || null,
-        autoRetried: Boolean(reused?.autoRetried)
+        autoRetried: Boolean(reused?.autoRetried),
+        submitAt: Number(reused?.submitAt) || 0
       };
     })
   };
@@ -1559,45 +1386,27 @@ function startMultiCameraDownload(scannerDevice, record, bindings, { backendUrl,
   saveVideoTasks(recordId, state);
   updateMultiRecordStatus(recordId, state);
 
-  const doSubmitAll = () => {
+  // 注册轮询器（超时预算仅用于积压提示，不判失败）
+  if (!videoStatusPollers.has(recordId)) {
+    const cameraCount = state.tasks.length;
+    const extraMs = (cameraCount - 1) * 480_000 + 900_000;
+    const nowMs = Date.now();
+    const deadlineMs = ctx.endTimeMs > nowMs
+      ? Math.max(ctx.endTimeMs + 120_000, nowMs + 180_000) + extraMs
+      : Math.max(nowMs + 600_000, ctx.endTimeMs + 120_000) + extraMs;
+    videoStatusPollers.set(recordId, { timer: null, deadlineMs });
+  }
+
+  const startPipeline = () => {
     videoSubmitTimers.delete(recordId);
     if (record?.deleted) return;
     if (!multiWritable(recordId)) return;
-    console.log(`[VideoDownload] 多路提交: 条码=${barcode} 路数=${state.tasks.length} 时间窗=${formatBackendTime(startTime)} ~ ${formatBackendTime(endTime)}`);
-    state.tasks
-      .filter((t) => t.status !== '成功')
-      .forEach((t) => {
-        const url = buildCameraTaskUrl(t, ctx, finalBackendUrl);
-        console.log(`[VideoDownload] 多路提交 第${t.index + 1}路 通道=${t.channelId} taskId=${t.taskId}`);
-        requestVideoInfoFromBackend(url.toString(), finalBackendUrl)
-          .then((info) => {
-            if (!multiWritable(recordId)) return;
-            if (info?.path) {
-              t.status = '成功';
-              t.path = info.path;
-              t.message = null;
-            } else if (info?.status === '失败') {
-              t.status = '失败';
-              t.message = info.message || '后端返回失败';
-            } else {
-              t.status = '等待';
-              t.message = info?.message ?? null;
-            }
-            saveVideoTasks(recordId, state);
-            maybeComposeOrContinue(recordId, state, ctx, barcode);
-          })
-          .catch((err) => {
-            if (!multiWritable(recordId)) return;
-            t.status = '失败';
-            t.message = `后端请求失败: ${err?.message || String(err)}`;
-            saveVideoTasks(recordId, state);
-            maybeComposeOrContinue(recordId, state, ctx, barcode);
-          });
-      });
-    startMultiPolling(recordId, state, ctx, barcode);
+    console.log(`[VideoDownload] 多路管线启动: 条码=${barcode} 路数=${state.tasks.length} 时间窗=${formatBackendTime(startTime)} ~ ${formatBackendTime(endTime)}`);
+    multiPipelineRuns.set(recordId, { state, ctx, barcode });
+    reconcileMultiPipeline(recordId);
   };
 
-  // 时间窗还没走完：先显示「等待」，到点再批量提交（与单路行为一致）
+  // 时间窗还没走完：先显示「等待」，到点再启动状态机（与单路行为一致）
   const submitDelayMs = endTime.getTime() + VIDEO_SUBMIT_BUFFER_MS - Date.now();
   if (submitDelayMs > 0) {
     const waitSec = Math.ceil(submitDelayMs / 1000);
@@ -1610,11 +1419,11 @@ function startMultiCameraDownload(scannerDevice, record, bindings, { backendUrl,
     saveVideoTasks(recordId, state);
     db.setRecordVideoInfo(recordId, { status: '等待', backendId: null, videoPath: null, message: `等待录像生成(约${waitSec}秒)` });
     notifyRecordVideoUpdatedNow(recordId);
-    console.log(`[VideoDownload] 多路时间窗未结束，${waitSec}秒后提交。条码: ${barcode}`);
-    videoSubmitTimers.set(recordId, setTimeout(doSubmitAll, submitDelayMs));
+    console.log(`[VideoDownload] 多路时间窗未结束，${waitSec}秒后启动。条码: ${barcode}`);
+    videoSubmitTimers.set(recordId, setTimeout(startPipeline, submitDelayMs));
     return;
   }
-  doSubmitAll();
+  startPipeline();
 }
 
 const STALE_THRESHOLD_MS = 10 * 60 * 1000;      // 超过 10 分钟无数据 → stale
@@ -2129,6 +1938,13 @@ if (gotTheLock) app.whenReady().then(async () => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+}).catch((err) => {
+  // 启动失败（DB 损坏/被占用等）必须可见：弹窗后退出，而不是静默挂死无窗口
+  console.error('[启动失败]', err);
+  try {
+    require('electron').dialog.showErrorBox('扫码软件启动失败', String(err?.message || err));
+  } catch (e) { /* ignore */ }
+  app.exit(1);
 });
 
 if (gotTheLock) {
@@ -2357,24 +2173,6 @@ ipcMain.handle('list-video-channels', async (event, params) => {
   }
 });
 
-ipcMain.handle('get-video-config', () => {
-  const raw = db.getSetting('video_config');
-  if (!raw) return { ok: true, config: null };
-  try {
-    const config = JSON.parse(String(raw));
-    return { ok: true, config };
-  } catch (e) {
-    return { ok: true, config: null };
-  }
-});
-
-ipcMain.handle('set-video-config', (event, config) => {
-  const safeConfig = config && typeof config === 'object' ? config : {};
-  const raw = JSON.stringify(safeConfig);
-  const result = db.setSetting('video_config', raw);
-  return result;
-});
-
 ipcMain.handle('simulate-scan', (event, { barcode }) => {
   const safeBarcode = String(barcode || '').trim();
   if (!safeBarcode) return { ok: false, message: 'empty barcode' };
@@ -2390,6 +2188,11 @@ ipcMain.handle('delete-record', (event, { id }) => {
   const safeId = Number(id);
   if (!Number.isFinite(safeId)) return { ok: false, message: 'invalid id' };
   db.deleteRecord(safeId);
+  // 同步清理在途任务：停轮询、清等待提交的定时器。
+  // 否则「等待录像生成」窗口内删除的记录，定时器到期仍会提交后端（闭包里的 record.deleted 是快照，拦不住）
+  stopVideoPolling(safeId);
+  videoSubmitTimers.delete(safeId);
+  notifyRecordVideoUpdated(safeId);
   return { ok: true };
 });
 
@@ -2531,73 +2334,12 @@ ipcMain.handle('retry-video-download', async (event, { id }) => {
     markVideoFailed(safeId, '工作台设备已禁用');
     return { ok: false, message: 'device disabled' };
   }
-  if (!scannerDevice.channel_id) {
-    markVideoFailed(safeId, '未配置录像通道');
-    return { ok: false, message: 'device has no channel' };
-  }
 
   stopVideoPolling(safeId);
-  videoRetryCounts.delete(safeId); // 用户手动重试：恢复完整自动重试机会
-  const backendUrl = getVideoBackendUrl();
-  downloadVideo(scannerDevice, record, { backendUrl, taskId: generateTaskId(), isRetry: true, force: true });
+  // 统一走 tryVideoRetry：多路绑定记录重入多路编排（保留已成功路、续跑合成），单路记录才走单路下载
+  tryVideoRetry(safeId, getVideoBackendUrl());
   showToast('已重新提交录像下载，状态稍后刷新');
   return { ok: true };
-});
-
-ipcMain.handle('open-live-preview', (event, params) => {
-  const videoDeviceId = Number(params?.video_device_id);
-  const channelId = String(params?.channel_id || '').trim();
-  if (!Number.isFinite(videoDeviceId)) return { ok: false, message: 'invalid video_device_id' };
-  if (!channelId) return { ok: false, message: 'empty channel_id' };
-  const device = db.getVideoDeviceById(videoDeviceId);
-  if (!device) return { ok: false, message: 'video device not found' };
-  let rtspPort = 554;
-  let sdkPort = 8000;
-  let streamType = 2;
-  if (device.extra_json) {
-    try {
-      const extra = JSON.parse(String(device.extra_json));
-      if (extra && Object.prototype.hasOwnProperty.call(extra, 'rtspPort') && extra.rtspPort) {
-        const n = Number(extra.rtspPort);
-        rtspPort = Number.isFinite(n) ? n : rtspPort;
-      }
-      if (extra && Object.prototype.hasOwnProperty.call(extra, 'sdkPort') && extra.sdkPort) {
-        const n = Number(extra.sdkPort);
-        sdkPort = Number.isFinite(n) ? n : sdkPort;
-      }
-      if (extra && Object.prototype.hasOwnProperty.call(extra, 'streamType') && extra.streamType) {
-        const n = Number(extra.streamType);
-        streamType = Number.isFinite(n) ? n : streamType;
-      }
-    } catch (e) { }
-  }
-
-  const backendUrl = getVideoBackendUrl();
-  let pageUrl;
-  try {
-    pageUrl = new URL('/video/live', backendUrl);
-    pageUrl.searchParams.set('channel', channelId);
-    pageUrl.searchParams.set('ip', String(device.base_url || ''));
-    pageUrl.searchParams.set('port', String(sdkPort || ''));
-    pageUrl.searchParams.set('username', String(device.username || ''));
-    pageUrl.searchParams.set('password', String(device.password || ''));
-    pageUrl.searchParams.set('rtspPort', String(rtspPort || ''));
-    pageUrl.searchParams.set('streamType', String(streamType || ''));
-  } catch (e) {
-    return { ok: false, message: 'invalid backend url' };
-  }
-
-  const win = new BrowserWindow({
-    width: 1100,
-    height: 760,
-    title: `实时预览 - 通道 ${channelId}`,
-    webPreferences: {
-      contextIsolation: true,
-      nodeIntegration: false
-    }
-  });
-  win.loadURL(pageUrl.toString());
-  return { ok: true, url: pageUrl.toString() };
 });
 
 ipcMain.handle('export-csv', async (event, params) => {
@@ -2640,7 +2382,11 @@ ipcMain.handle('export-csv', async (event, params) => {
     ].join(',');
   });
   const csv = [header, ...lines].join('\n');
-  fs.writeFileSync(filePath, csv, 'utf8');
+  try {
+    fs.writeFileSync(filePath, csv, 'utf8');
+  } catch (e) {
+    return { ok: false, message: `写入CSV失败: ${e?.message || e}` };
+  }
   return { ok: true, filePath, count: records.length };
 });
 
@@ -2737,39 +2483,6 @@ function hasWorkspaceForRecord(r) {
   return Number.isFinite(d) && d > 0 && !!db.getDeviceById(d);
 }
 
-// 批量补下载：对当前筛选条件下"无视频且非成功"的记录重新提交下载（上限 300 条）
-ipcMain.handle('retry-video-batch', (event, params) => {
-  const filter = params && typeof params === 'object' ? params : {};
-  const rows = db.queryRecords({
-    keyword: filter.keyword || null,
-    date: filter.date || null,
-    dateFrom: filter.dateFrom || null,
-    dateTo: filter.dateTo || null,
-    deviceId: filter.deviceId || null,
-    onlyDeleted: false,
-    videoStatus: filter.videoStatus || '',
-    page: 1,
-    pageSize: 50
-  });
-  const candidates = rows.filter((r) => !r.deleted && !String(r.video_path || '').trim() && String(r.video_status || '') !== '成功' && hasWorkspaceForRecord(r));
-  if (!candidates.length) return { ok: true, submitted: 0 };
-
-  console.log(`[VideoRetry] 批量补下载 ${candidates.length} 条（按当前筛选条件；跳过无工作台/已成功/已下载 ${rows.length - candidates.length} 条）`);
-  showToast(`正在补下载 ${candidates.length} 条视频…（每条间隔 8 秒，防止 NVR 登录锁定）`);
-  candidates.forEach((r, idx) => {
-    setTimeout(() => {
-      try {
-        stopVideoPolling(Number(r.id)); // 先停掉可能存在的旧轮询，避免双轮询
-        videoRetryCounts.delete(Number(r.id)); // 用户发起的补下载：恢复完整自动重试机会
-        tryVideoRetry(Number(r.id), getVideoBackendUrl());
-      } catch (e) {
-        console.error(`[VideoRetry] 补下载单条失败(id=${r.id}): ${e?.message || e}`);
-      }
-    }, 3000 + idx * 8000);
-  });
-  return { ok: true, submitted: candidates.length };
-});
-
 // 按选中记录 ID 批量补下载（列表多选操作）
 ipcMain.handle('retry-video-ids', (event, params) => {
   const ids = Array.isArray(params?.ids)
@@ -2792,7 +2505,6 @@ ipcMain.handle('retry-video-ids', (event, params) => {
     setTimeout(() => {
       try {
         stopVideoPolling(Number(r.id));
-        videoRetryCounts.delete(Number(r.id)); // 用户发起的补下载：恢复完整自动重试机会
         tryVideoRetry(Number(r.id), getVideoBackendUrl());
       } catch (e) {
         console.error(`[VideoRetry] 补下载单条失败(id=${r.id}): ${e?.message || e}`);
